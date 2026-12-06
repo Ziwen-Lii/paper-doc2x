@@ -1,0 +1,113 @@
+.pdf-pane-scroll {
+  position: relative;
+  min-width: 0;
+  min-height: 0;
+  width: 100%;
+  height: 100%;
+  overflow: auto;
+  background: var(--pdf-surface, #eeece6);
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+
+.pdf-pane-scroll:focus-visible {
+  outline: 2px solid var(--accent, #295e53);
+  outline-offset: -2px;
+}
+
+.pdf-pane-pages {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  flex: none;
+  gap: 20px;
+  padding: 16px 12px 24px;
+}
+
+.pdf-pane-page {
+  position: relative;
+  flex: none;
+  background: #fff;
+  box-shadow: 0 1px 3px rgb(46 40 28 / 14%), 0 5px 14px rgb(46 40 28 / 7%);
+}
+
+.pdf-pane-canvas {
+  display: block;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+}
+
+.pdf-pane-overlay {
+  position: absolute;
+  inset: auto;
+  margin: 0;
+  padding: 0;
+  border: 1px solid transparent;
+  background: transparent;
+  border-radius: 2px;
+  cursor: pointer;
+}
+
+.pdf-pane-overlay:hover,
+.pdf-pane-overlay:focus-visible,
+.pdf-pane-overlay[aria-pressed="true"] {
+  border-color: #438578;
+  background: rgb(39 133 117 / 13%);
+}
+
+.pdf-pane-overlay:focus-visible {
+  outline: 1px solid #2c655a;
+  outline-offset: 2px;
+}
+
+.pdf-pane-overlay[aria-pressed="true"] {
+  z-index: 1;
+  border-color: #326e64;
+  background: rgb(39 133 117 / 19%);
+}
+
+.pdf-pane-load {
+  position: absolute;
+  top: 12px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 3;
+  width: fit-content;
+  max-width: calc(100% - 24px);
+  margin: 0;
+  padding: 7px 12px;
+  border: 1px solid #d8d3c8;
+  border-radius: 4px;
+  color: #504b42;
+  background: #fbf9f4;
+  font-size: 12px;
+}
+
+.pdf-pane-page-error {
+  position: absolute;
+  inset: 16px auto auto 16px;
+  color: #763e35;
+  background: #fcf4f0;
+  margin: 0;
+  padding: 8px;
+  font-size: 12px;
+}
+
+.pdf-pane-snip {
+  position: absolute;
+  inset: 0;
+  z-index: 2;
+  cursor: crosshair;
+  touch-action: none;
+  user-select: none;
+}
+
+.pdf-pane-snip-box {
+  position: absolute;
+  border: 1px solid #2a796b;
+  background: rgb(57 155 138 / 17%);
+  pointer-events: none;
+}
