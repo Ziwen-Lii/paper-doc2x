@@ -186,3 +186,183 @@ def test_100_page_memory_gate(tmp_path):
     assert stats["blocks"]["table"] == 98
     assert stats["blocks"]["figure"] == 196
     assert stats["peak_rss_bytes"] < 600_000_000
+
+
+def test_booktabs_three_line_table_and_spurious_script_guard(tmp_path):
+    pdf_path = tmp_path / "booktabs.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=595, height=842)
+        # Draw three horizontal booktabs rules with no vertical borders.
+        for y in (120, 140, 188):
+            page.draw_line((60, y), (460, y), width=0.8)
+        page.insert_text((70, 134), "Method", fontsize=10)
+        page.insert_text((260, 134), "Accuracy", fontsize=10)
+        page.insert_text((70, 156), "Baseline", fontsize=10)
+        page.insert_text((260, 156), "72.4", fontsize=10)
+        page.insert_text((70, 176), "SSPE", fontsize=10)
+        page.insert_text((260, 176), "88.1", fontsize=10)
+        page.insert_text((60, 112), "Table 1: Three-line comparison.", fontsize=9)
+        pdf.save(pdf_path)
+
+    parsed = next(iter(parse_pdf(pdf_path, tmp_path / "assets")))
+    tables = [b for b in parsed["blocks"] if b["block_type"] == "table"]
+    assert len(tables) == 1
+    assert tables[0]["table"] == [["Method", "Accuracy"], ["Baseline", "72.4"], ["SSPE", "88.1"]]
+
+    from backend.app.parser.math_guard import extract_text, protect_inline
+
+    # Body-sized prose word with spurious TEXT_FONT_SUPERSCRIPT flag must not become ^{For}.
+    fake_lines = [{
+        "spans": [
+            {"text": "x", "size": 11.0, "font": "Times-Roman", "flags": 4, "origin": (10.0, 100.0), "bbox": (10, 90, 16, 102)},
+            {"text": "2", "size": 7.5, "font": "Times-Roman", "flags": 5, "origin": (16.0, 96.0), "bbox": (16, 88, 20, 97)},
+            {"text": ". ", "size": 11.0, "font": "Times-Roman", "flags": 4, "origin": (20.0, 100.0), "bbox": (20, 90, 24, 102)},
+            {"text": "For", "size": 10.8, "font": "Times-Roman", "flags": 5, "origin": (26.0, 100.0), "bbox": (26, 90, 44, 102)},
+            {"text": " each task.", "size": 11.0, "font": "Times-Roman", "flags": 4, "origin": (44.0, 100.0), "bbox": (44, 90, 96, 102)},
+        ],
+    }]
+    text, fragments, _ = extract_text(fake_lines)
+    md, placeholders = protect_inline(text, fragments)
+    assert "For each task." in md
+    assert list(placeholders.values()) == ["$x^{2}$"]
+
+
+def test_centered_frontmatter_and_packed_section_headings(tmp_path):
+    pdf_path = tmp_path / "aaai-layout.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=612, height=792)
+        page.insert_text((110, 96), "Source-Level Unlearning for Language Agents", fontsize=15, fontname="hebo")
+        page.insert_text((246, 144), "Anonymous submission", fontsize=11, fontname="hebo")
+        # Left column: Abstract + packed heading above tight prose
+        page.insert_text((150, 210), "Abstract", fontsize=11, fontname="hebo")
+        page.insert_textbox(
+            fitz.Rect(54, 224, 290, 320),
+            "Memory agents retain traces across sessions that require consistent removal.",
+            fontsize=10,
+            fontname="helv",
+        )
+        page.insert_text((54, 344), "1 Introduction", fontsize=12, fontname="hebo")
+        page.insert_textbox(
+            fitz.Rect(54, 348, 290, 490),
+            "Modern agents store conversations, derived summaries, retrieval indices, and profiles "
+            "across tasks, so forgetting a source requires auditing downstream dependencies carefully.",
+            fontsize=10,
+            fontname="helv",
+        )
+        # Right column: vector diagram + caption + right-column prose
+        page.draw_rect(fitz.Rect(324, 215, 554, 345))
+        page.draw_line((326, 260), (552, 260), width=0.8)
+        page.draw_line((326, 305), (552, 305), width=0.8)
+        page.insert_text((340, 240), "Acquire\tVerify", fontsize=10, fontname="helv")
+        page.insert_text((340, 285), "Revoke\tClean", fontsize=10, fontname="helv")
+        page.insert_text((324, 362), "Figure 1: Memory lifecycle diagram.", fontsize=9, fontname="helv")
+        page.insert_textbox(
+            fitz.Rect(324, 376, 554, 480),
+            "Derived views inherit provenance and require local counterfactual repair after revocation.",
+            fontsize=10,
+            fontname="helv",
+        )
+        pdf.save(pdf_path)
+
+    parsed = next(iter(parse_pdf(pdf_path, tmp_path / "assets")))
+    blocks = parsed["blocks"]
+    abstract = next(b for b in blocks if b["source_text"] == "Abstract")
+    intro = next(b for b in blocks if b["source_text"] == "1 Introduction")
+    fig = next(b for b in blocks if b["block_type"] == "figure")
+    fig_cap = next(b for b in blocks if b["source_text"].startswith("Figure 1:"))
+    anon = next(b for b in blocks if "Anonymous submission" in b["source_text"])
+    assert anon["block_type"] == "paragraph"
+    assert abstract["col_idx"] == 0 and intro["col_idx"] == 0
+    assert fig["col_idx"] == 1
+    assert fig["order_idx"] > intro["order_idx"]
+    assert fig_cap["caption_of"] == fig["id"]
+    assert [b for b in blocks if b["block_type"] == "table"] == []
+
+
+def test_algorithm_block_with_rules_not_table_and_nested_sprites_merge(tmp_path):
+    pdf_path = tmp_path / "algo-fig.pdf"
+    with fitz.open() as pdf:
+        page = pdf.new_page(width=612, height=792)
+        # Algorithm 1 surrounded by booktabs-like rules in left column
+        for y in (60, 76, 172):
+            page.draw_line((54, y), (290, y), width=0.8)
+        page.insert_text((54, 71), "Algorithm 1: Local Reconstruction", fontsize=9.5, fontname="hebo")
+        page.insert_textbox(
+            fitz.Rect(54, 82, 290, 168),
+            "Require: State M; revoked source F\n"
+            "1: for all u in U do\n"
+            "2: if valid(u) then retain(u)\n"
+            "3: end for",
+            fontsize=9,
+            fontname="helv",
+        )
+        # Sparse chart grid with figure caption in right column
+        for x in range(330, 550, 20):
+            page.draw_line((x, 70), (x, 190), width=0.5)
+        for y in range(70, 210, 20):
+            page.draw_line((330, y), (530, y), width=0.5)
+        page.insert_text((335, 185), "10", fontsize=8, fontname="helv")
+        page.insert_text((324, 206), "Figure 2: Bar leakage plot.", fontsize=9, fontname="helv")
+        pdf.save(pdf_path)
+
+    parsed = next(iter(parse_pdf(pdf_path, tmp_path / "assets")))
+    blocks = parsed["blocks"]
+    assert [b for b in blocks if b["block_type"] == "table"] == []
+    figs = [b for b in blocks if b["block_type"] == "figure"]
+    assert len(figs) == 1
+    algo = next(b for b in blocks if "1: for all u in U do" in b["source_text"])
+    assert "\n" in algo["source_text"]
+
+
+
+def test_four_vector_panels_with_one_caption_emit_one_figure_in_both_parsers(tmp_path):
+    from backend.app.parser.vision_parser import _build_vision_blocks
+
+    source = tmp_path / "panel-chart.pdf"
+    caption = (
+        "Figure 1: A side-by-side comparison across all four experimental conditions "
+        "with a single common legend."
+    )
+    with fitz.open() as document:
+        page = document.new_page(width=595, height=842)
+        page.insert_text(
+            (55, 110), "The four independent evaluation settings use shared metrics and axes.", fontsize=10,
+        )
+        for index, left in enumerate((65, 155, 245, 335)):
+            page.insert_text((left + 6, 201), f"Panel {index + 1}", fontsize=8, fontname="hebo")
+            page.draw_polyline(
+                [(left, 260), (left + 5, 210), (left + 59, 250)],
+                color=(0.1, 0.44, 0.52), width=1,
+            )
+        page.insert_text((55, 295), caption, fontsize=10)
+        document.save(source)
+
+    page = list(parse_pdf(source, tmp_path / "assets"))[0]
+    figures = [block for block in page["blocks"] if block["block_type"] == "figure"]
+    assert len(figures) == 1
+    figure = figures[0]
+    assert figure["bbox"][0] <= 65 and figure["bbox"][2] >= 394
+    with fitz.open(source) as pdf:
+        labels = pdf[0].get_text(clip=fitz.Rect(figure["bbox"]))
+        assert all(f"Panel {index}" in labels for index in range(1, 5))
+    parsed_caption = next(block for block in page["blocks"] if block["block_type"] == "caption")
+    assert parsed_caption["caption_of"] == figure["id"]
+    assert parsed_caption["order_idx"] == figure["order_idx"] + 1
+
+    vision = _build_vision_blocks(
+        [{"type": "caption", "markdown": caption}],
+        1, page["width"], page["height"], page["blocks"],
+    )
+    assert [block["block_type"] for block in vision] == ["figure", "caption"]
+    assert vision[-1]["caption_of"] == vision[0]["id"]
+
+
+def test_neighbors_with_distinct_captions_are_not_grouped_as_panels():
+    from backend.app.parser.table_figure import _consolidate_figures
+
+    plots = [fitz.Rect(60, 210, 119, 260), fitz.Rect(149, 210, 208, 260)]
+    captions = [
+        ("figure", fitz.Rect(52, 285, 127, 299)),
+        ("figure", fitz.Rect(142, 285, 221, 299)),
+    ]
+    assert _consolidate_figures(plots, [], captions, []) == plots

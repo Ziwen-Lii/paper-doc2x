@@ -1,6 +1,10 @@
 from urllib.parse import quote
 
-from .api_common import JsonApiProvider, ProviderHttpError, chat_instruction, image_payload, schema_instruction
+from .api_common import (
+    JsonApiProvider, ProviderHttpError, chat_instruction, image_payload,
+    normalize_chat_messages, schema_instruction,
+)
+from .base import ProviderError
 
 
 class GeminiProvider(JsonApiProvider):
@@ -8,6 +12,10 @@ class GeminiProvider(JsonApiProvider):
     name = "Gemini API"
     default_base_url = "https://generativelanguage.googleapis.com/v1beta"
     default_api_prefix = "/v1beta"
+
+    def __init__(self, config: dict):
+        super().__init__(config)
+        self._supports_json_schema = True
 
     def _auth_headers(self, config):
         return {"x-goog-api-key": config["api_key"]} if config.get("api_key") else {}
@@ -21,11 +29,13 @@ class GeminiProvider(JsonApiProvider):
 
     @staticmethod
     def _text(result):
-        candidates = result.get("candidates", []) if isinstance(result, dict) else []
-        if not candidates:
+        candidates = result.get("candidates") if isinstance(result, dict) else None
+        if not candidates or not isinstance(candidates[0], dict):
             return ""
+        content = candidates[0].get("content") or {}
+        parts = content.get("parts") or []
         return "".join(
-            item.get("text", "") for item in candidates[0].get("content", {}).get("parts", [])
+            item.get("text", "") for item in parts
             if isinstance(item, dict) and not item.get("thought", False)
         )
 
@@ -33,7 +43,13 @@ class GeminiProvider(JsonApiProvider):
     def _require_text(cls, result):
         answer = cls._text(result)
         if not answer.strip():
-            raise RuntimeError("Gemini API returned no text")
+            reason = ""
+            if isinstance(result, dict):
+                candidates = result.get("candidates") or []
+                if candidates and isinstance(candidates[0], dict):
+                    reason = str(candidates[0].get("finishReason") or "")
+            suffix = f" (finishReason={reason})" if reason else ""
+            raise ProviderError(f"Gemini API returned no text{suffix}")
         return answer
 
     async def generate(self, prompt, schema=None, *, section=""):
@@ -41,14 +57,17 @@ class GeminiProvider(JsonApiProvider):
         payload = self._payload([{"role": "user", "parts": [{"text": instruction}]}])
         options = payload["generationConfig"]
         if schema is not None:
-            options.update(responseMimeType="application/json", responseJsonSchema=schema)
+            options["responseMimeType"] = "application/json"
+            if self._supports_json_schema:
+                options["responseJsonSchema"] = schema
         path = self._model_path() + ":generateContent"
         try:
             result = await self._request("POST", path, payload)
         except ProviderHttpError as exc:
-            if schema is None or exc.status not in (400, 422):
+            if "responseJsonSchema" not in options or exc.status not in (400, 422):
                 raise
-            options.pop("responseJsonSchema")
+            self._supports_json_schema = False
+            options.pop("responseJsonSchema", None)
             result = await self._request("POST", path, payload)
         return self._require_text(result)
 
@@ -65,6 +84,8 @@ class GeminiProvider(JsonApiProvider):
         payload = self._payload([{"role": "user", "parts": [
             {"text": instruction}, {"inlineData": {"mimeType": media_type, "data": encoded}},
         ]}])
+        if mode == "page":
+            payload["generationConfig"]["responseMimeType"] = "application/json"
         return self._require_text(await self._request("POST", self._model_path() + ":generateContent", payload))
 
     async def stream_chat(self, messages, context):
@@ -73,12 +94,13 @@ class GeminiProvider(JsonApiProvider):
                 "role": "model" if message["role"] == "assistant" else "user",
                 "parts": [{"text": message["content"]}],
             }
-            for message in messages
+            for message in normalize_chat_messages(messages)
         ]
         payload = self._payload(contents)
         payload["systemInstruction"] = {"parts": [{"text": chat_instruction(context)}]}
         async for event in self._events(self._model_path() + ":streamGenerateContent?alt=sse", payload):
-            if event.get("error"):
-                raise RuntimeError("Gemini API reported a streaming error")
+            if err := event.get("error"):
+                msg = err.get("message") if isinstance(err, dict) else str(err)
+                raise ProviderError(f"Gemini API streaming error: {msg}" if msg else "Gemini API reported a streaming error")
             if text := self._text(event):
                 yield text

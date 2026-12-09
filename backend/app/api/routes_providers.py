@@ -1,3 +1,5 @@
+import asyncio
+from contextlib import suppress
 from datetime import UTC, datetime
 from typing import Literal
 from uuid import uuid4
@@ -7,6 +9,7 @@ from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from ..providers.base import BatchContext, Provider, TranslateItem
+from ..providers.model_discovery import discover_models
 
 router = APIRouter(prefix="/api/providers", tags=["providers"])
 ProviderKind = Literal[
@@ -23,6 +26,13 @@ class ProviderProfile(BaseModel):
     config: dict = Field(default_factory=dict)
     concurrency_limit: int | None = Field(default=None, ge=1, le=16)
     is_default: bool = False
+
+
+class DiscoverModelsRequest(BaseModel):
+    kind: ProviderKind
+    config: dict = Field(default_factory=dict)
+    provider_id: str | None = None
+    refresh: bool = False
 
 
 def visible_config(config: dict, *, redacted: bool = False) -> dict:
@@ -54,6 +64,16 @@ async def require_profile(database, provider_id: str, *, include_secrets: bool =
     return profile_record(row, include_secrets=include_secrets)
 
 
+def with_model_override(profile: dict, model: str | None) -> dict:
+    if not model or not model.strip() or model.strip() == profile["config"].get("model"):
+        return profile
+    config = {**profile["config"], "model": model.strip()}
+    if profile["kind"] == "codex_app_server":
+        # A temporary model choice should use that model's default service tier.
+        config.pop("service_tier", None)
+    return {**profile, "config": config}
+
+
 def build_provider(profile: dict) -> Provider:
     from ..providers.agy_adapter import AgyAcpProvider, AgyPrintProvider
     from ..providers.api_anthropic import AnthropicProvider
@@ -70,21 +90,26 @@ def build_provider(profile: dict) -> Provider:
         import sys
         from ..config import ROOT
 
+        bridge_args = ["-m", "bridges.agy_mcp_bridge"]
+        if config.get("mode"):
+            bridge_args.extend(["--mode", str(config["mode"])])
+        if config.get("timeout"):
+            bridge_args.extend(["--timeout", str(config["timeout"])])
+        env = dict(config.get("env") or {}) if isinstance(config.get("env"), dict) else {}
+        if config.get("binary"):
+            env["PAPER_DOC2X_AGY_BINARY"] = str(config["binary"])
+        if config.get("model"):
+            env["PAPER_DOC2X_AGY_MODEL"] = str(config["model"])
         config = {
             **config,
             "transport": "stdio",
             "command": sys.executable,
-            "args": ["-m", "bridges.agy_mcp_bridge"],
+            "args": bridge_args,
             "cwd": str(ROOT),
             "tool": "translate_academic_batch",
             "field_map": {"prompt": "{{prompt}}", "output_schema": "{{json_schema}}"},
+            "env": env,
         }
-        env = {}
-        if config.get("binary"):
-            env["PAPER_DOC2X_AGY_BINARY"] = config["binary"]
-        if config.get("model"):
-            env["PAPER_DOC2X_AGY_MODEL"] = config["model"]
-        config["env"] = env
     provider = {
         "agy_acp": AgyAcpProvider,
         "agy_print": AgyPrintProvider,
@@ -105,7 +130,11 @@ def build_provider(profile: dict) -> Provider:
 
 def concurrency_for(profile: ProviderProfile) -> int:
     if profile.kind in API_KINDS:
-        return profile.concurrency_limit or (4 if profile.kind == "openai_compat" else 2)
+        return min(profile.concurrency_limit or (4 if profile.kind == "openai_compat" else 2), 16)
+    if profile.kind == "codex_app_server":
+        return min(profile.concurrency_limit or 4, 6)
+    if profile.kind == "codex_exec":
+        return min(profile.concurrency_limit or 2, 4)
     return min(profile.concurrency_limit or 1, 2)
 
 
@@ -130,6 +159,22 @@ async def list_providers(request: Request):
     return [profile_record(row) for row in rows]
 
 
+@router.post("/discover-models")
+async def discover_provider_models(request: Request, body: DiscoverModelsRequest):
+    config = dict(body.config or {})
+    if body.provider_id:
+        saved = await require_profile(request.app.state.database, body.provider_id, include_secrets=True)
+        if saved["kind"] == body.kind:
+            config = merged_profile_config(saved["config"], config)
+    return await discover_models(body.kind, config, refresh=body.refresh)
+
+
+@router.get("/{provider_id}/models")
+async def list_provider_models(request: Request, provider_id: str, refresh: bool = False):
+    profile = await require_profile(request.app.state.database, provider_id, include_secrets=True)
+    return await discover_models(profile["kind"], profile["config"], refresh=refresh)
+
+
 @router.get("/{provider_id}")
 async def get_provider(request: Request, provider_id: str):
     return await require_profile(request.app.state.database, provider_id)
@@ -139,7 +184,8 @@ async def get_provider(request: Request, provider_id: str):
 async def create_provider(request: Request, profile: ProviderProfile):
     database = request.app.state.database
     provider_id = uuid4().hex
-    async with database.connect() as connection:
+
+    async def _create(connection):
         if profile.is_default:
             await connection.execute("UPDATE provider_profiles SET is_default = 0")
         await connection.execute(
@@ -148,15 +194,16 @@ async def create_provider(request: Request, profile: ProviderProfile):
             (provider_id, profile.name, profile.kind, json.dumps(profile.config), concurrency_for(profile),
              profile.is_default, datetime.now(UTC).isoformat()),
         )
-        await connection.commit()
+
+    await database.run_write(_create)
     return await require_profile(database, provider_id)
 
 
 @router.put("/{provider_id}")
 async def update_provider(request: Request, provider_id: str, profile: ProviderProfile):
     database = request.app.state.database
-    async with database.connect() as connection:
-        await connection.execute("BEGIN IMMEDIATE")
+
+    async def _update(connection):
         row = await (await connection.execute(
             "SELECT kind, config_json FROM provider_profiles WHERE id = ?", (provider_id,)
         )).fetchone()
@@ -174,14 +221,16 @@ async def update_provider(request: Request, provider_id: str, profile: ProviderP
             (profile.name, profile.kind, json.dumps(config), concurrency_for(profile),
              profile.is_default, provider_id),
         )
-        await connection.commit()
+
+    await database.run_write(_update)
     return await require_profile(database, provider_id)
 
 
 @router.delete("/{provider_id}", status_code=204)
 async def delete_provider(request: Request, provider_id: str):
     database = request.app.state.database
-    async with database.connect() as connection:
+
+    async def _delete(connection):
         active = await (await connection.execute(
             """SELECT 1 FROM translation_jobs WHERE provider_id = ?
                AND status IN ('queued', 'running', 'paused') LIMIT 1""", (provider_id,)
@@ -191,7 +240,8 @@ async def delete_provider(request: Request, provider_id: str):
         result = await connection.execute("DELETE FROM provider_profiles WHERE id = ?", (provider_id,))
         if result.rowcount == 0:
             raise HTTPException(404, "Provider not found")
-        await connection.commit()
+
+    await database.run_write(_delete)
 
 
 @router.post("/{provider_id}/test")
@@ -199,23 +249,27 @@ async def test_provider(request: Request, provider_id: str, translate: bool = Fa
     profile = await require_profile(request.app.state.database, provider_id, include_secrets=True)
     try:
         provider = build_provider(profile)
-    except (ValueError, RuntimeError, TimeoutError) as error:
+    except Exception as error:
         return {"ok": False, "latency_ms": 0, "message": str(error), "tools": []}
 
     try:
-        health = (await provider.healthcheck()).model_dump()
-        if health["ok"] and translate:
-            outputs = await provider.translate_batch(
-                [TranslateItem(id="probe", type="paragraph", text="The result follows from [[MATH_0]].")],
-                BatchContext(),
-            )
-            response = next((out.zh for out in outputs if out.id == "probe"), "")
-            health["translation"] = response
-            health["ok"] = len(outputs) == 1 and response.count("[[MATH_0]]") == 1
-            if not health["ok"]:
-                health["message"] = "The test translation changed the original formula token."
+        async with asyncio.timeout(90):
+            health = (await provider.healthcheck()).model_dump()
+            if health["ok"] and translate:
+                outputs = await provider.translate_batch(
+                    [TranslateItem(id="probe", type="paragraph", text="The result follows from [[MATH_0]].")],
+                    BatchContext(),
+                )
+                response = next((out.zh for out in outputs if out.id == "probe"), "")
+                health["translation"] = response
+                health["ok"] = len(outputs) == 1 and response.count("[[MATH_0]]") == 1
+                if not health["ok"]:
+                    health["message"] = "The test translation changed the original formula token."
         return health
-    except (ValueError, RuntimeError, TimeoutError) as error:
+    except TimeoutError:
+        return {"ok": False, "latency_ms": 0, "message": "Provider health check timed out after 90s.", "tools": []}
+    except Exception as error:
         return {"ok": False, "latency_ms": 0, "message": str(error), "tools": []}
     finally:
-        await provider.aclose()
+        with suppress(Exception):
+            await provider.aclose()

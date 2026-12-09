@@ -13,7 +13,7 @@ from .api.routes_glossary import router as glossary_router
 from .api.routes_jobs import job_error_handler, router as jobs_router
 from .api.routes_ocr import router as ocr_router
 from .api.routes_pdf_tools import router as pdf_tools_router
-from .api.routes_providers import build_provider, require_profile, router as providers_router
+from .api.routes_providers import build_provider, require_profile, router as providers_router, with_model_override
 from .config import FRONTEND_DIST, data_path
 from .db.database import Database
 from .translator.job_runner import JobError, JobRunner
@@ -26,8 +26,9 @@ async def lifespan(app: FastAPI):
     app.state.database = database
     parser = app.state.document_parser = DocumentParser(database)
 
-    async def resolve_provider(provider_id: str):
-        return build_provider(await require_profile(database, provider_id, include_secrets=True))
+    async def resolve_provider(provider_id: str, model_override: str | None = None):
+        profile = await require_profile(database, provider_id, include_secrets=True)
+        return build_provider(with_model_override(profile, model_override))
 
     runner = app.state.job_runner = JobRunner(database, resolve_provider)
     try:
@@ -40,7 +41,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Paper Doc2X", lifespan=lifespan)
-app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
+app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]", "::1"])
 app.add_exception_handler(JobError, job_error_handler)
 
 
@@ -50,9 +51,7 @@ async def protect_local_api(request: Request, call_next):
     if origin and request.method not in {"GET", "HEAD", "OPTIONS"}:
         try:
             browser = urlsplit(origin)
-            valid = browser.scheme == "http" and browser.hostname in {"127.0.0.1", "localhost"} and (
-                browser.netloc == request.headers.get("host") or browser.port == 5173
-            )
+            valid = browser.scheme in {"http", "https"} and browser.hostname in {"127.0.0.1", "localhost", "::1"}
         except ValueError:
             valid = False
         if not valid:

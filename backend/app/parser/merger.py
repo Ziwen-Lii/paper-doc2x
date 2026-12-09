@@ -1,8 +1,10 @@
 import re
 
 END_OF_SENTENCE = re.compile(r"""[.?!:;。？！；：][\s'"”’\])}]*$""")
+ABBREVIATION_END = re.compile(r"""(?:et\s+al|e\.g|i\.e|vs|Fig|Figs|Eq|Eqs|Tab|Sec|No|Dr|Prof|al)\.\s*$""", re.I)
 FIRST_WORD = re.compile(r"""^[\s'"“‘\[(]*(\w+)""")
-CONTINUATION_WORDS = {"and", "but", "or", "as", "of", "to", "in", "with", "which", "that", "by", "for"}
+CJK_START = re.compile(r"^[\s「『（(]*[\u3400-\u9fff]")
+MATH_OR_CITE_START = re.compile(r"^[\s(]*(?:\[\[(?:MATH|CITE)_\d+\]\]|\$|\[\d)")
 
 
 def merge_continuation(previous, current):
@@ -14,10 +16,20 @@ def merge_continuation(previous, current):
         return
     if (previous["page_no"], previous["col_idx"]) == (current["page_no"], current["col_idx"]):
         return
-    if END_OF_SENTENCE.search(previous["source_text"].rstrip()):
+    prev_text = previous["source_text"].rstrip()
+    if not prev_text:
         return
-    word = FIRST_WORD.match(current["source_text"])
-    if not word or not (word[1][0].islower() or word[1].casefold() in CONTINUATION_WORDS):
+    if END_OF_SENTENCE.search(prev_text) and not ABBREVIATION_END.search(prev_text):
+        return
+    curr_text = current["source_text"].lstrip()
+    if not curr_text:
+        return
+    starts_continuation = False
+    if CJK_START.match(curr_text) or MATH_OR_CITE_START.match(curr_text) or prev_text.endswith((",", "-", "–", "—")):
+        starts_continuation = True
+    elif word := FIRST_WORD.match(curr_text):
+        starts_continuation = word[1][0].islower()
+    if not starts_continuation:
         return
     group_id = previous["merge_group_id"] or previous["id"]
     previous["merge_group_id"] = group_id

@@ -7,7 +7,7 @@ from .pdf_layout import OVERFLOW_TITLE, layout_document, save_pdf
 
 
 def _metadata(output, original):
-    metadata = original.metadata.copy()
+    metadata = (original.metadata or {}).copy()
     if title := metadata.get("title"):
         metadata["title"] = title + " · 双语对照"
     output.set_metadata(metadata)

@@ -2,7 +2,7 @@ from collections import Counter
 import re
 
 PLACEHOLDER = re.compile(r"\[\[(?:MATH|CITE)_\d+\]\]")
-TOKEN_SHAPE = re.compile(r"\[\[(?:MATH|CITE)_[^\[\]\s]*\]\]")
+TOKEN_SHAPE = re.compile(r"\[\[\s*(?:MATH|CITE)\s*_[^\[\]]*\]\]", re.I)
 
 
 class TranslationValidationError(ValueError):
@@ -28,15 +28,25 @@ def validate_placeholders(source: str, translated: str) -> None:
 def validate_batch(items, outputs) -> tuple[dict[str, str], dict[str, str]]:
     expected = {item.id: item.text for item in items}
     actual = {}
+    duplicates: set[str] = set()
+    unexpected = 0
     for result in outputs:
         if result.id not in expected:
-            raise TranslationValidationError("The response included an unexpected translation ID")
+            unexpected += 1
+            continue
         if result.id in actual:
-            raise TranslationValidationError(f"Duplicate translation ID {result.id}")
+            duplicates.add(result.id)
+            continue
         actual[result.id] = result.zh
+
+    if not actual and unexpected:
+        raise TranslationValidationError("The response included only unexpected translation IDs")
 
     accepted, errors = {}, {}
     for identifier, source in expected.items():
+        if identifier in duplicates:
+            errors[identifier] = f"Duplicate translation ID {identifier}"
+            continue
         if identifier not in actual:
             errors[identifier] = f"Missing translation ID {identifier}"
             continue

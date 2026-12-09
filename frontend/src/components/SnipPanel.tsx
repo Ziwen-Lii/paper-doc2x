@@ -20,7 +20,10 @@ export default function SnipPanel({ docId, selection, providers, onClose }: {
   const [copied, setCopied] = useState(false);
   const upload = useRef<HTMLInputElement>(null);
   const inflight = useRef<AbortController | undefined>(undefined);
-  const vision = providers.filter((provider) => ['openai_compat', 'anthropic', 'gemini'].includes(provider.kind));
+  const copyTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const vision = providers.filter((provider) =>
+    ['codex_app_server', 'codex_exec', 'openai_compat', 'anthropic', 'gemini'].includes(provider.kind),
+  );
 
   useEffect(() => {
     inflight.current?.abort();
@@ -34,6 +37,8 @@ export default function SnipPanel({ docId, selection, providers, onClose }: {
 
   useEffect(() => {
     const paste = (event: ClipboardEvent) => {
+      const target = event.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) return;
       const image = [...(event.clipboardData?.files ?? [])].find((item) => item.type.startsWith('image/'));
       if (!image) return;
       event.preventDefault();
@@ -46,7 +51,11 @@ export default function SnipPanel({ docId, selection, providers, onClose }: {
       setError('');
     };
     window.addEventListener('paste', paste);
-    return () => { window.removeEventListener('paste', paste); inflight.current?.abort(); };
+    return () => {
+      window.removeEventListener('paste', paste);
+      inflight.current?.abort();
+      clearTimeout(copyTimer.current);
+    };
   }, []);
 
   function selectFile(event: ChangeEvent<HTMLInputElement>) {
@@ -99,6 +108,8 @@ export default function SnipPanel({ docId, selection, providers, onClose }: {
     try {
       await navigator.clipboard.writeText(output);
       setCopied(true);
+      clearTimeout(copyTimer.current);
+      copyTimer.current = setTimeout(() => setCopied(false), 1800);
     } catch (failure) {
       setError(asError(failure));
     }

@@ -139,7 +139,11 @@ def _math_nodes(node):
 
 def _office_math(tex, *, display=False, label=""):
     try:
-        markup = ElementTree.fromstring(convert(tex, display="block" if display else "inline"))
+        cleaned = re.sub(r"\\tag\{[^{}]{1,32}\}", "", tex)
+        cleaned = re.sub(r"\\(?:q?quad|displaystyle|limits|nolimits)\b", " ", cleaned).strip()
+        if not cleaned:
+            return None
+        markup = ElementTree.fromstring(convert(cleaned, display="block" if display else "inline"))
         nodes = _math_nodes(markup)
         if not nodes:
             return None
@@ -154,12 +158,34 @@ def _office_math(tex, *, display=False, label=""):
         return None
 
 
+INLINE_MARKUP = re.compile(r"\*\*([^*\n]+)\*\*|(?<!\*)\*([^*\n]+)\*(?!\*)|`([^`\n]+)`")
+
+
+def _add_plain_or_styled(paragraph, segment: str):
+    pos = 0
+    for match in INLINE_MARKUP.finditer(segment):
+        if pos < match.start():
+            paragraph.add_run(segment[pos:match.start()])
+        if match[1] is not None:
+            run = paragraph.add_run(match[1])
+            run.bold = True
+        elif match[2] is not None:
+            run = paragraph.add_run(match[2])
+            run.italic = True
+        else:
+            run = paragraph.add_run(match[3])
+            run.font.name = "Menlo"
+        pos = match.end()
+    if pos < len(segment):
+        paragraph.add_run(segment[pos:])
+
+
 def _add_text(paragraph, text):
     text = _clean(text)
     previous = 0
     for match in INLINE_FORMULA.finditer(text):
         if previous < match.start():
-            paragraph.add_run(text[previous:match.start()])
+            _add_plain_or_styled(paragraph, text[previous:match.start()])
         tex = match[1] or match[2]
         if (equation := _office_math(tex)) is not None:
             paragraph._p.append(equation)
@@ -169,7 +195,7 @@ def _add_text(paragraph, text):
             run.italic = True
         previous = match.end()
     if previous < len(text):
-        paragraph.add_run(text[previous:])
+        _add_plain_or_styled(paragraph, text[previous:])
 
 
 def _set_font(style, font, size=None):
@@ -287,12 +313,14 @@ def export_docx(source: ExportSource, destination: Path) -> None:
         if kind == "title":
             style = "Title"
         elif kind == "heading":
-            level = min(9, len(block.get("section_path", "").split(" / ")))
+            section = (block.get("section_path") or "").strip()
+            level = min(9, max(1, len(section.split(" / ")) if section else 1))
             style = f"Heading {level}"
         elif kind in {"caption", "footnote"}:
             style = "Caption"
         if kind in {"title", "heading"}:
             main = re.sub(r"^#{1,6}\s+", "", main)
+            target = re.sub(r"^#{1,6}\s+", "", target)
         _add_text(document.add_paragraph(style=style), main)
         if source.bilingual and primary and target and primary != target:
             _add_text(document.add_paragraph(style=TRANSLATED_STYLE), target)

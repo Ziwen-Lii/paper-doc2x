@@ -8,6 +8,7 @@ from ..providers.base import BatchContext, TranslateItem
 from .validator import PLACEHOLDER, TranslationValidationError, validate_placeholders
 
 API_KINDS = {"openai_compat", "anthropic", "gemini"}
+HIGH_THROUGHPUT_KINDS = API_KINDS | {"codex_app_server"}
 SENTENCE_BREAK = re.compile(r"(?<=[.!?])\s+|(?<=[。！？])")
 EAST_ASIAN = re.compile(r"[\u2e80-\u9fff\uac00-\ud7ff]")
 
@@ -46,24 +47,45 @@ def _make_unit(parts: list[dict], preceding: str) -> Unit:
         inverses.append({global_token: local for local, global_token in mapping.items()})
 
     first = parts[0]
+    joined = texts[0]
+    for nxt in texts[1:]:
+        if joined.endswith("-") and len(joined) >= 2 and joined[-2].isalpha() and nxt[:1].islower():
+            joined = joined[:-1] + nxt
+        else:
+            joined = joined + " " + nxt
     return Unit(
-        TranslateItem(id=first["id"], type=first["block_type"], text=" ".join(texts)),
+        TranslateItem(id=first["id"], type=first["block_type"], text=joined),
         tuple(parts), first["section_path"], preceding, tuple(inverses),
     )
 
 
 def create_units(rows: Iterable[dict], preceding_by_id: dict[str, str]) -> Iterator[Unit]:
-    parts = []
-    for block in rows:
-        if parts:
-            previous = parts[-1]
-            shared = block["merge_group_id"] and block["merge_group_id"] == previous["merge_group_id"]
-            if not shared or block["merge_part"] != previous["merge_part"] + 1:
+    """Group split paragraphs sharing merge_group_id even across intervening captions/tables."""
+    row_list = list(rows)
+    groups: dict[str, list[dict]] = {}
+    for block in row_list:
+        gid = block.get("merge_group_id")
+        if gid:
+            groups.setdefault(gid, []).append(block)
+    for parts in groups.values():
+        parts.sort(key=lambda b: b.get("merge_part", 0))
+
+    emitted_groups: set[str] = set()
+    for block in row_list:
+        gid = block.get("merge_group_id")
+        if gid and gid in groups and len(groups[gid]) > 1:
+            if gid in emitted_groups:
+                continue
+            parts = groups[gid]
+            contiguous = all(
+                parts[i].get("merge_part", 0) == parts[i - 1].get("merge_part", 0) + 1
+                for i in range(1, len(parts))
+            )
+            if contiguous:
+                emitted_groups.add(gid)
                 yield _make_unit(parts, preceding_by_id.get(parts[0]["id"], ""))
-                parts = []
-        parts.append(block)
-    if parts:
-        yield _make_unit(parts, preceding_by_id.get(parts[0]["id"], ""))
+                continue
+        yield _make_unit([block], preceding_by_id.get(block["id"], ""))
 
 
 def preceding_context(rows: Iterable[dict]) -> dict[str, str]:
@@ -77,7 +99,7 @@ def preceding_context(rows: Iterable[dict]) -> dict[str, str]:
 
 
 def batch_units(units: Iterable[Unit], kind: str) -> Iterator[list[Unit]]:
-    target, max_items = (1200, 8) if kind in API_KINDS else (750, 5)
+    target, max_items = (1200, 8) if kind in HIGH_THROUGHPUT_KINDS else (750, 5)
     batch = []
     used = 0
     for unit in units:
@@ -119,7 +141,7 @@ def context_for(document: dict, job: dict, units: list[Unit], glossary: dict[str
     )
 
 
-def cache_key(unit: Unit, context: BatchContext) -> str:
+def cache_key(unit: Unit, context: BatchContext, provider_id: str = "") -> str:
     payload = [
         unit.item.text,
         [part["source_md"] for part in unit.blocks],
@@ -128,6 +150,7 @@ def cache_key(unit: Unit, context: BatchContext) -> str:
         context.style_preset,
         sorted(matched_terms(context.glossary, unit.item.text).items()),
         context.instruction,
+        provider_id,
     ]
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False).encode()).hexdigest()
 
@@ -156,7 +179,7 @@ def split_translation(unit: Unit, translated: str) -> list[str]:
         if lower > upper:
             raise TranslationValidationError("Keep placeholders from each source paragraph in their original paragraph order")
         near = min(max(ideal, lower), upper)
-        candidates = range(max(lower, near - 10), min(upper, near + 10) + 1)
+        candidates = range(max(lower, near - 12), min(upper, near + 12) + 1)
         boundary = min(
             candidates,
             key=lambda pos: (

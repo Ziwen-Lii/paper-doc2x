@@ -5,8 +5,8 @@ import WorkbenchDialog from './WorkbenchDialog';
 
 const BLANK = { source_term: '', target_term: '', category: 'general', locked: true };
 
-export default function GlossaryModal({ docId, providerId, canExtract, onClose }: {
-  docId: string; providerId: string; canExtract: boolean; onClose: () => void;
+export default function GlossaryModal({ docId, providerId, canExtract, onExtracted, onClose }: {
+  docId: string; providerId: string; canExtract: boolean; onExtracted?: () => void; onClose: () => void;
 }) {
   const path = `${docPath(docId)}/glossary`;
   const [terms, setTerms] = useState<GlossaryTerm[]>([]);
@@ -82,6 +82,7 @@ export default function GlossaryModal({ docId, providerId, canExtract, onClose }
       const query = providerId ? `?provider_id=${encodeURIComponent(providerId)}` : '';
       await request(`${path}/extract${query}`, { method: 'POST' });
       await reload();
+      onExtracted?.();
       return '术语已提取';
     });
   }

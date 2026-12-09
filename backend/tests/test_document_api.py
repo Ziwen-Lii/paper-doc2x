@@ -39,6 +39,10 @@ async def test_upload_stream_range_and_delete(document_client):
             await asyncio.sleep(0.01)
     assert document["status"] == "parsed", document
     assert document["parsed_pages"] == 2
+    assert document["translatable_blocks"] >= 2
+    assert document["translated_blocks"] == 0
+    listed = (await document_client.get("/api/docs")).json()
+    assert listed[0]["translatable_blocks"] == document["translatable_blocks"]
 
     page = (await document_client.get(f"/api/docs/{doc_id}/pages/2")).json()
     assert (page["width"], page["height"]) == (600, 800)

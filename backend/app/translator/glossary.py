@@ -4,6 +4,7 @@ import re
 from uuid import uuid4
 
 from ..db.models import utcnow
+from ..providers.base import extract_json
 
 ANALYSIS_SCHEMA = {
     "type": "object",
@@ -85,10 +86,7 @@ def analysis_prompt(document, blocks):
 
 
 def extract_analysis(text):
-    raw = text.strip()
-    if raw.startswith("```"):
-        raw = raw.partition("\n")[2].rpartition("```")[0]
-    output = json.loads(raw)
+    output = extract_json(text)
     if not isinstance(output, dict) or not isinstance(output.get("paper_brief"), str):
         raise ValueError("Pre-analysis did not return a paper brief")
     brief = output["paper_brief"].strip()[:5000]
@@ -105,7 +103,7 @@ def extract_analysis(text):
 
 
 async def save_analysis(database, doc_id, brief, terms):
-    async with database.connect() as connection:
+    async def _write(connection):
         await connection.execute("BEGIN IMMEDIATE")
         row = await (await connection.execute("SELECT meta_json FROM documents WHERE id = ?", (doc_id,))).fetchone()
         if row is None:
@@ -131,3 +129,5 @@ async def save_analysis(database, doc_id, brief, terms):
         )
         await connection.commit()
         return len(added)
+
+    return await database.run_write(_write)

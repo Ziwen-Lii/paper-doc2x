@@ -2,7 +2,8 @@ CREATE TABLE IF NOT EXISTS translation_job_options (
     job_id TEXT PRIMARY KEY REFERENCES translation_jobs(id) ON DELETE CASCADE,
     pre_analyze INTEGER NOT NULL,
     block_id TEXT,
-    instruction TEXT NOT NULL DEFAULT ''
+    instruction TEXT NOT NULL DEFAULT '',
+    model_override TEXT
 );
 
 CREATE TABLE IF NOT EXISTS translation_job_blocks (

@@ -1,4 +1,7 @@
 import {
+  ChevronLeft, ChevronRight, Contrast, Eye, EyeOff, Minus, Plus, RotateCcw,
+} from 'lucide-react';
+import {
   memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState,
   type CSSProperties, type PointerEvent,
 } from 'react';
@@ -29,7 +32,7 @@ interface PageGeometry { width: number; height: number; rotation: number }
 type Point = [number, number];
 
 const DEFAULT_PAGE: PageGeometry = { width: 612, height: 792, rotation: 0 };
-const MAX_PAGE_WIDTH = 800;
+const MAX_PAGE_WIDTH = 840;
 const MAX_CANVAS_PIXELS = 1_800_000;
 const PAGE_BUFFER = 2;
 
@@ -161,10 +164,17 @@ const PdfCanvas = memo(function PdfCanvas({ document, pageNo, cssWidth, onGeomet
       disposed = true;
       renderTask?.cancel();
       pdfPage?.cleanup();
-      canvas.width = 0;
-      canvas.height = 0;
     };
   }, [document, pageNo, cssWidth, onGeometry]);
+
+  // Release GPU/RAM backing store only on unmount or document/page change to avoid resize flicker.
+  useEffect(() => () => {
+    const canvas = canvasRef.current;
+    if (canvas) {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }, [document, pageNo]);
 
   return (
     <>
@@ -216,9 +226,12 @@ function SnipLayer({ geometry, onComplete }: SnipLayerProps) {
     const last = localPoint(event);
     const region = event.currentTarget.getBoundingClientRect();
     start.current = null;
-    setBox(null);
     if (Math.abs(last[0] - first[0]) * region.width < 9 ||
-        Math.abs(last[1] - first[1]) * region.height < 9) return;
+        Math.abs(last[1] - first[1]) * region.height < 9) {
+      setBox(null);
+      return;
+    }
+    setBox(orderedBox(first, last));
     onComplete(orderedBox(turn(first, -geometry.rotation), turn(last, -geometry.rotation)));
   }
 
@@ -240,10 +253,13 @@ function SnipLayer({ geometry, onComplete }: SnipLayerProps) {
 interface FrameProps {
   pageNo: number;
   width: number;
+  renderWidth: number;
   geometry: PageGeometry;
   visibleDocument: PDFDocumentProxy | null;
   blocks?: Block[];
   selectedBlockId: string | null;
+  pulsingBlockId: string | null;
+  showBounds: boolean;
   focused: boolean;
   snipMode: boolean;
   onSnip?: PdfPaneProps['onSnip'];
@@ -253,32 +269,34 @@ interface FrameProps {
 }
 
 const PdfFrame = memo(function PdfFrame({
-  pageNo, width, geometry, visibleDocument, blocks, selectedBlockId, focused,
-  snipMode, onSnip, onSelect, onGeometry, bind,
+  pageNo, width, renderWidth, geometry, visibleDocument, blocks, selectedBlockId, pulsingBlockId,
+  showBounds, focused, snipMode, onSnip, onSelect, onGeometry, bind,
 }: FrameProps) {
   const mount = useCallback((node: HTMLDivElement | null) => bind(pageNo, node), [bind, pageNo]);
   return (
     <div
       ref={mount}
-      className="pdf-pane-page"
+      className={`pdf-pane-page${showBounds ? ' pdf-show-bounds' : ''}`}
       style={{ width, aspectRatio: displayAspect(geometry) }}
       data-pdf-page={pageNo}
       data-page={pageNo}
       data-page-active={focused ? 'true' : undefined}
     >
+      <span className="pdf-page-badge" aria-hidden="true">P.{pageNo}</span>
       {visibleDocument && (
         <>
-          <PdfCanvas document={visibleDocument} pageNo={pageNo} cssWidth={width} onGeometry={onGeometry} />
+          <PdfCanvas document={visibleDocument} pageNo={pageNo} cssWidth={renderWidth} onGeometry={onGeometry} />
           {!snipMode && blocks?.map((block) => {
             if (block.block_type === 'header_footer') return null;
             const box = displayedBox(block.bbox, geometry);
             if (box[0] === box[2] || box[1] === box[3]) return null;
             const selected = selectedBlockId === block.id;
+            const pulsing = pulsingBlockId === block.id;
             return (
               <button
                 key={block.id}
                 type="button"
-                className="pdf-pane-overlay"
+                className={`pdf-pane-overlay${pulsing ? ' is-pulsing' : ''}`}
                 style={boxPosition(box)}
                 aria-label={block.source_text.trim().slice(0, 100) || `第 ${pageNo} 页 ${block.block_type}`}
                 aria-pressed={selected}
@@ -302,7 +320,12 @@ export default function PdfPane({
   const scrollRef = useRef<HTMLDivElement>(null);
   const frames = useRef<(HTMLDivElement | null)[]>([]);
   const nextFrame = useRef(0);
-  const [width, setWidth] = useState(270);
+  const [baseWidth, setBaseWidth] = useState(270);
+  const [zoom, setZoom] = useState(1);
+  const [renderWidth, setRenderWidth] = useState(270);
+  const [showBounds, setShowBounds] = useState(false);
+  const [invertPdf, setInvertPdf] = useState(false);
+  const [pulsingId, setPulsingId] = useState<string | null>(null);
   const [focus, setFocus] = useState(activePage);
   const [load, setLoad] = useState<{ docId: string; pdf: PDFDocumentProxy | null } | null>(null);
   const [geometry, setGeometry] = useState<Record<number, PageGeometry>>({});
@@ -313,6 +336,13 @@ export default function PdfPane({
   const resizeAnchor = useRef<{ page: number; position: number } | null>(null);
   const handledJump = useRef<{ nonce: number; done: boolean } | null>(null);
   const pageNumbers = useMemo(() => Array.from({ length: pageCount }, (_, index) => index + 1), [pageCount]);
+  const width = Math.round(baseWidth * zoom);
+
+  // Debounce canvas re-rasterization while resizing divider or zooming so pages never flash blank.
+  useEffect(() => {
+    const timer = setTimeout(() => setRenderWidth(width), 140);
+    return () => clearTimeout(timer);
+  }, [width]);
 
   const bind = useCallback((page: number, node: HTMLDivElement | null) => { frames.current[page] = node; }, []);
   const remember = useCallback((page: number, dimensions: PageGeometry) => {
@@ -374,13 +404,14 @@ export default function PdfPane({
   useEffect(() => {
     const scroller = scrollRef.current;
     if (!scroller) return;
-    let measuredWidth = 270;
+    let measuredWidth = 0;
     const measure = () => {
-      const nextWidth = Math.max(100, Math.min(MAX_PAGE_WIDTH, scroller.clientWidth - 32));
+      const nextWidth = Math.max(120, Math.min(MAX_PAGE_WIDTH, scroller.clientWidth - 36));
       if (nextWidth === measuredWidth) return;
+      const isInitial = measuredWidth === 0;
       const page = lastPage.current;
       const frame = frames.current[page];
-      if (frame?.offsetHeight && scroller.scrollTop > 0) {
+      if (!isInitial && frame?.offsetHeight && scroller.scrollTop > 0) {
         resizeAnchor.current = {
           page,
           position: clampUnit(
@@ -389,7 +420,8 @@ export default function PdfPane({
         };
       }
       measuredWidth = nextWidth;
-      setWidth(nextWidth);
+      setBaseWidth(nextWidth);
+      if (isInitial) setRenderWidth(nextWidth);
     };
     const observer = new ResizeObserver(measure);
     measure();
@@ -443,7 +475,7 @@ export default function PdfPane({
 
   const jumpPageData = jump ? pages[jump.page] : undefined;
   useLayoutEffect(() => {
-    if (!jump || handledJump.current?.nonce === jump.nonce && handledJump.current.done) return;
+    if (!jump || (handledJump.current?.nonce === jump.nonce && handledJump.current.done)) return;
     const node = scrollRef.current;
     const page = Math.max(1, Math.min(pageCount, jump.page));
     const frame = frames.current[page];
@@ -459,37 +491,134 @@ export default function PdfPane({
     handledJump.current = { nonce: jump.nonce, done: !jump.blockId || Boolean(jumpPageData) };
     lastPage.current = page;
     setFocus(page);
+    if (jump.blockId && block) setPulsingId(jump.blockId);
   }, [jump, jumpPageData, pageCount]);
+
+  useEffect(() => {
+    if (!pulsingId) return;
+    const timer = setTimeout(() => setPulsingId(null), 1100);
+    return () => clearTimeout(timer);
+  }, [pulsingId]);
+
+  const jumpQuick = (nextPage: number) => {
+    const clamped = Math.max(1, Math.min(pageCount, nextPage));
+    const node = scrollRef.current;
+    const frame = frames.current[clamped];
+    if (node && frame) {
+      node.scrollTop = Math.max(0, frame.offsetTop - 16);
+      jumpTop.current = node.scrollTop;
+    }
+    setFocus(clamped);
+    if (clamped !== lastPage.current) {
+      lastPage.current = clamped;
+      activeCallback.current(clamped);
+    }
+  };
+
+  const anchorZoom = () => {
+    const scroller = scrollRef.current;
+    const frame = frames.current[focus];
+    if (scroller && frame?.offsetHeight && scroller.scrollTop > 0) {
+      resizeAnchor.current = {
+        page: focus,
+        position: clampUnit((scroller.scrollTop + readingOffset(scroller) - frame.offsetTop) / frame.offsetHeight),
+      };
+    }
+  };
+
+  const adjustZoom = (delta: number) => {
+    anchorZoom();
+    setZoom((prev) => Math.max(0.7, Math.min(1.65, Number((prev + delta).toFixed(2)))));
+  };
+
+  const resetZoom = () => {
+    anchorZoom();
+    setZoom(1);
+  };
 
   const document = load?.docId === docId ? load.pdf : null;
   const defaultPage = geometry[1] ?? pages[1] ?? DEFAULT_PAGE;
 
   return (
-    <div ref={scrollRef} className="pdf-pane-scroll" data-testid="pdf-scroll"
-         tabIndex={0} aria-label="原始 PDF 阅读区" onScroll={scroll}>
+    <div className="pdf-pane-root">
       {!document && (
         <p className="pdf-pane-load" role="status">
           {load?.docId === docId ? '原始 PDF 无法打开' : '正在打开原始 PDF…'}
         </p>
       )}
-      <div className="pdf-pane-pages">
-        {pageNumbers.map((pageNo) => (
-          <PdfFrame
-            key={`${docId}:${pageNo}`}
-            pageNo={pageNo}
-            width={width}
-            geometry={geometry[pageNo] ?? pages[pageNo] ?? defaultPage}
-            visibleDocument={Math.abs(pageNo - focus) <= PAGE_BUFFER ? document : null}
-            blocks={pages[pageNo]?.blocks}
-            selectedBlockId={pageNo === activePage ? selectedBlockId : null}
-            focused={pageNo === focus}
-            snipMode={snipMode}
-            onSnip={onSnip}
-            onSelect={onSelectBlock}
-            onGeometry={remember}
-            bind={bind}
-          />
-        ))}
+      <div
+        ref={scrollRef}
+        className={`pdf-pane-scroll${invertPdf ? ' pdf-pane-inverted' : ''}`}
+        data-testid="pdf-scroll"
+        tabIndex={0}
+        aria-label="原始 PDF 阅读区"
+        onScroll={scroll}
+      >
+        <div className="pdf-pane-pages">
+          {pageNumbers.map((pageNo) => (
+            <PdfFrame
+              key={`${docId}:${pageNo}`}
+              pageNo={pageNo}
+              width={width}
+              renderWidth={renderWidth}
+              geometry={geometry[pageNo] ?? pages[pageNo] ?? defaultPage}
+              visibleDocument={Math.abs(pageNo - focus) <= PAGE_BUFFER ? document : null}
+              blocks={pages[pageNo]?.blocks}
+              selectedBlockId={pageNo === activePage ? selectedBlockId : null}
+              pulsingBlockId={pulsingId}
+              showBounds={showBounds}
+              focused={pageNo === focus}
+              snipMode={snipMode}
+              onSnip={onSnip}
+              onSelect={onSelectBlock}
+              onGeometry={remember}
+              bind={bind}
+            />
+          ))}
+        </div>
+      </div>
+      <div className="pdf-hud" role="toolbar" aria-label="PDF 阅读控制">
+        <button type="button" className="pdf-hud-btn" onClick={() => jumpQuick(focus - 1)} disabled={focus <= 1} title="上一页">
+          <ChevronLeft size={14} />
+        </button>
+        <span className="pdf-hud-page">{focus} / {pageCount}</span>
+        <button type="button" className="pdf-hud-btn" onClick={() => jumpQuick(focus + 1)} disabled={focus >= pageCount} title="下一页">
+          <ChevronRight size={14} />
+        </button>
+        <span className="pdf-hud-sep" aria-hidden="true" />
+        <button type="button" className="pdf-hud-btn" onClick={() => adjustZoom(-0.15)} disabled={zoom <= 0.72} title="缩小 PDF">
+          <Minus size={14} />
+        </button>
+        <button type="button" className="pdf-hud-zoom" onClick={resetZoom} title="重置适配宽度">
+          {Math.round(zoom * 100)}%
+        </button>
+        <button type="button" className="pdf-hud-btn" onClick={() => adjustZoom(0.15)} disabled={zoom >= 1.62} title="放大 PDF">
+          <Plus size={14} />
+        </button>
+        {zoom !== 1 && (
+          <button type="button" className="pdf-hud-btn" onClick={resetZoom} title="恢复默认缩放">
+            <RotateCcw size={13} />
+          </button>
+        )}
+        <span className="pdf-hud-sep" aria-hidden="true" />
+        <button
+          type="button"
+          className="pdf-hud-btn"
+          aria-pressed={showBounds}
+          onClick={() => setShowBounds((v) => !v)}
+          title="显示或隐藏解析区域框"
+        >
+          {showBounds ? <Eye size={14} /> : <EyeOff size={14} />}
+        </button>
+        <button
+          type="button"
+          className="pdf-hud-btn"
+          aria-pressed={invertPdf}
+          onClick={() => setInvertPdf((v) => !v)}
+          title="夜间反转 PDF 底色"
+        >
+          <Contrast size={14} />
+        </button>
       </div>
     </div>
   );

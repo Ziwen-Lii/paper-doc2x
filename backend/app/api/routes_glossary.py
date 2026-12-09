@@ -8,6 +8,7 @@ from fastapi import APIRouter, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse, Response
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..providers.base import ProviderError
 from .routes_docs import require_document
 from .routes_jobs import choose_provider
 
@@ -50,9 +51,8 @@ async def get_glossary(request: Request, doc_id: str):
 
 
 async def write_terms(database, doc_id: str, terms: list[Term]) -> list[str]:
-    ids = []
-    async with database.connect() as connection:
-        await connection.execute("BEGIN IMMEDIATE")
+    async def _write(connection):
+        ids = []
         for term in terms:
             row = await (await connection.execute(
                 "SELECT id FROM glossary_terms WHERE doc_id = ? AND source_term = ?", (doc_id, term.source_term)
@@ -70,8 +70,9 @@ async def write_terms(database, doc_id: str, terms: list[Term]) -> list[str]:
                        VALUES (?, ?, ?, ?, ?, ?)""", (term_id, doc_id, term.source_term, *values)
                 )
             ids.append(term_id)
-        await connection.commit()
-    return ids
+        return ids
+
+    return await database.run_write(_write)
 
 
 @router.post("", status_code=201)
@@ -87,8 +88,8 @@ async def add_term(request: Request, doc_id: str, body: Term):
 async def update_term(request: Request, doc_id: str, term_id: str, body: Term):
     database = request.app.state.database
     term = body
-    async with database.connect() as connection:
-        await connection.execute("BEGIN IMMEDIATE")
+
+    async def _update(connection):
         existing = await connection.execute_fetchall(
             "SELECT 1 FROM glossary_terms WHERE doc_id = ? AND source_term = ? AND id <> ?",
             (doc_id, term.source_term, term_id),
@@ -101,18 +102,30 @@ async def update_term(request: Request, doc_id: str, term_id: str, body: Term):
             (term.source_term, term.target_term, term.category, term.locked, doc_id, term_id),
         )
         if not updated.rowcount:
+            global_row = await (await connection.execute(
+                "SELECT 1 FROM glossary_terms WHERE doc_id IS NULL AND id = ?", (term_id,)
+            )).fetchone()
+            if global_row:
+                raise HTTPException(403, "Global glossary terms cannot be modified from a single paper.")
             raise HTTPException(404, "Glossary term not found")
-        await connection.commit()
+
+    await database.run_write(_update)
     return {**term.model_dump(), "id": term_id, "doc_id": doc_id}
 
 
 @router.delete("/{term_id}", status_code=204)
 async def delete_term(request: Request, doc_id: str, term_id: str):
-    async with request.app.state.database.connect() as connection:
+    async def _delete(connection):
         result = await connection.execute("DELETE FROM glossary_terms WHERE doc_id = ? AND id = ?", (doc_id, term_id))
         if not result.rowcount:
+            global_row = await (await connection.execute(
+                "SELECT 1 FROM glossary_terms WHERE doc_id IS NULL AND id = ?", (term_id,)
+            )).fetchone()
+            if global_row:
+                raise HTTPException(403, "Global glossary terms cannot be deleted from a single paper.")
             raise HTTPException(404, "Glossary term not found")
-        await connection.commit()
+
+    await request.app.state.database.run_write(_delete)
 
 
 @router.post("/import", status_code=201)
@@ -153,4 +166,7 @@ async def extract_glossary(request: Request, doc_id: str, provider_id: str | Non
     database = request.app.state.database
     await require_document(database, doc_id)
     selected = await choose_provider(database, provider_id)
-    return await request.app.state.job_runner.extract_glossary(doc_id, selected)
+    try:
+        return await request.app.state.job_runner.extract_glossary(doc_id, selected)
+    except (ProviderError, TimeoutError, RuntimeError, ValueError) as error:
+        raise HTTPException(422, f"Glossary extraction failed: {error}") from error

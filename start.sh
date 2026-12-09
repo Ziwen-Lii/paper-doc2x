@@ -22,8 +22,10 @@ subprocess.run([sys.executable, "-m", "pip", "install", *packages], check=True)
 PYLIBS
   fi
 fi
-if [[ ! -f frontend/dist/index.html ]]; then
+if [[ ! -d frontend/node_modules ]]; then
   npm --prefix frontend ci
+fi
+if [[ ! -f frontend/dist/index.html ]] || [[ -n "$(find frontend/src frontend/package.json frontend/index.html -newer frontend/dist/index.html -print -quit 2>/dev/null)" ]]; then
   npm --prefix frontend run build
 fi
 exec .venv/bin/python -m uvicorn backend.app.main:app --host 127.0.0.1 --port "${PAPER_DOC2X_PORT:-8765}"

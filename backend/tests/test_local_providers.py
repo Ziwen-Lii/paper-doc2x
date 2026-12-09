@@ -2,6 +2,7 @@ import json
 import os
 from pathlib import Path
 import sys
+from contextlib import asynccontextmanager
 from textwrap import dedent
 
 import pytest
@@ -10,7 +11,7 @@ from mcp.client.stdio import stdio_client
 
 from backend.app.providers.base import ProviderError
 from backend.app.providers.cli_common import JsonLineSession, SessionSlot, open_process, run_cli
-from backend.app.providers.codex_adapter import app_server_refusal
+from backend.app.providers.codex_adapter import CodexAppServerProvider, app_server_refusal
 
 
 def test_session_rotates_on_tenth_batch_and_section_change():
@@ -49,6 +50,62 @@ async def test_app_server_approval_declined_before_client_result(tmp_path):
     async with open_process((sys.executable, "-c", fake), cwd=tmp_path) as process:
         client = JsonLineSession(process, versioned=False, deny=app_server_refusal)
         assert await client.request("initialize", {}) == {"decision": "decline"}
+
+
+async def test_codex_luna_passes_medium_effort_and_fast_tier(tmp_path, monkeypatch):
+    calls = []
+    events = []
+
+    class FakeRpc:
+        def clear_pending(self):
+            events.clear()
+
+        async def request(self, method, params, **kwargs):
+            calls.append((method, params))
+            if method == "thread/start":
+                return {
+                    "thread": {"id": "test-thread", "ephemeral": True},
+                    "approvalPolicy": "never", "sandbox": {"type": "readOnly", "networkAccess": False},
+                    "model": "gpt-6-luna", "serviceTier": "priority",
+                }
+            if method == "thread/unsubscribe":
+                return {}
+            assert method == "turn/start"
+            events.extend([
+                {"method": "item/completed", "params": {
+                    "threadId": "test-thread", "turnId": "test-turn",
+                    "item": {"type": "agentMessage", "phase": "final_answer", "text": "ok"},
+                }},
+                {"method": "turn/completed", "params": {
+                    "threadId": "test-thread", "turn": {"id": "test-turn", "status": "completed"},
+                }},
+            ])
+            return {"turn": {"id": "test-turn"}}
+
+        async def event(self):
+            return events.pop(0)
+
+    @asynccontextmanager
+    async def connect():
+        yield FakeRpc(), tmp_path
+
+    provider = CodexAppServerProvider({
+        "model": "gpt-6-luna", "reasoning_effort": "medium", "service_tier": "priority",
+    })
+    monkeypatch.setattr(provider, "_connect", connect)
+    try:
+        assert await provider.generate("Test translation") == "ok"
+        assert await provider.vision_ocr(tmp_path / "page.png", "page") == "ok"
+    finally:
+        await provider.aclose()
+    threads = [params for method, params in calls if method == "thread/start"]
+    turns = [params for method, params in calls if method == "turn/start"]
+    assert len(threads) == len(turns) == 2
+    assert all(t["model"] == "gpt-6-luna" and t["serviceTier"] == "priority" for t in threads)
+    assert all(t["allowProviderModelFallback"] is False for t in threads)
+    assert all(t["config"]["model_reasoning_effort"] == "medium" for t in threads)
+    assert all(t["effort"] == "medium" for t in turns)
+    assert turns[1]["input"][1]["type"] == "localImage"
 
 
 async def test_agy_bridge_maps_translation_custom_and_plain_schemas(tmp_path):

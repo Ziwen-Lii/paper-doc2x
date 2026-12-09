@@ -6,6 +6,7 @@ from uuid import uuid4
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from starlette.background import BackgroundTask
 
 from ..db.models import block_record, document_record
 from ..exporters.common import ExportSource
@@ -66,18 +67,11 @@ async def load_source(database, doc_id: str, bilingual: bool) -> ExportSource:
         rows = await connection.execute_fetchall(
             "SELECT * FROM blocks WHERE doc_id = ? ORDER BY page_no, order_idx", (doc_id,)
         )
-        latest_job = await (await connection.execute(
-            """SELECT j.skip_references FROM translation_jobs j
-               JOIN translation_job_options o ON o.job_id = j.id
-               WHERE j.doc_id = ? AND o.block_id IS NULL AND j.status IN ('completed', 'failed')
-               ORDER BY j.updated_at DESC, j.created_at DESC LIMIT 1""", (doc_id,)
-        )).fetchone()
 
     blocks = [block_record(row) for row in rows]
-    if latest_job and latest_job["skip_references"]:
-        for block in blocks:
-            if block["block_type"] == "reference":
-                block["translated_md"] = ""
+    for block in blocks:
+        if block["block_type"] == "reference" and block.get("status") == "skipped":
+            block["translated_md"] = ""
     return ExportSource(document_record(doc), database.document_dir(doc_id) / "source.pdf", blocks, bilingual)
 
 
@@ -86,6 +80,8 @@ async def export_document(request: Request, doc_id: str, body: ExportRequest):
     database = request.app.state.database
     bilingual = True if body.format == "pdf_xelatex" else body.bilingual
     source = await load_source(database, doc_id, bilingual)
+    if not source.source_pdf.is_file() and body.format in {"pdf_layout", "pdf_interleaved", "pdf_sidebyside"}:
+        raise HTTPException(404, "Original PDF file is missing")
     suffix, media_type = FORMAT_INFO[body.format]
     if body.format == "latex_zip" and not source.bilingual:
         suffix = "-LaTeX-中文.zip"
@@ -94,7 +90,7 @@ async def export_document(request: Request, doc_id: str, body: ExportRequest):
     directory.mkdir(exist_ok=True)
     destination = directory / f"{uuid4().hex}{Path(name).suffix}"
     try:
-        if media_type == "application/pdf":
+        if body.format in {"pdf_layout", "pdf_interleaved", "pdf_sidebyside"}:
             await request.app.state.document_parser.run_pdf(export_file, body.format, source, destination)
         else:
             await asyncio.to_thread(export_file, body.format, source, destination)
@@ -103,4 +99,12 @@ async def export_document(request: Request, doc_id: str, body: ExportRequest):
     except (OSError, ValueError, RuntimeError) as error:
         destination.unlink(missing_ok=True)
         raise HTTPException(422, f"Export failed. {error}") from error
-    return FileResponse(destination, filename=name, media_type=media_type)
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
+    return FileResponse(
+        destination,
+        filename=name,
+        media_type=media_type,
+        background=BackgroundTask(destination.unlink, missing_ok=True),
+    )

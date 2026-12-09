@@ -70,6 +70,17 @@ test('uploads, synchronizes both reader panes, edits and downloads', async ({ pa
   ], { encoding: 'utf8' });
   expect(markdown).toContain(continuedParagraph);
   expect(markdown).toContain(editedText);
+
+  // Verify fullscreen immersive reading mode & layout switching.
+  await page.getByTestId('fullscreen-open').click();
+  await expect(page.getByTestId('workbench')).toHaveClass(/is-fullscreen/);
+  await expect(page.getByTestId('fullscreen-dock')).toBeVisible();
+  await page.getByTestId('fullscreen-dock').getByRole('button', { name: '专注双语' }).click();
+  await expect(page.getByTestId('workbench')).toHaveClass(/wb-fs-reader/);
+  await expect(page.getByTestId('reading-pane')).toBeVisible();
+  await page.getByTestId('fullscreen-exit').click();
+  await expect(page.getByTestId('workbench')).not.toHaveClass(/is-fullscreen/);
+
   expect(errors).toEqual([]);
 });
 

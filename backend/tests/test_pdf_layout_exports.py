@@ -81,3 +81,28 @@ def test_hybrid_scan_translation_covers_baked_text_and_keeps_surrounding_image(t
         pixels = output[0].get_pixmap()
         assert pixels.pixel(260, 100) == (255, 255, 255)
         assert pixels.pixel(50, 250) == image.pixel(50, 250)
+
+
+def test_layout_pdf_renders_tex_macros_without_raw_dollars(tmp_path: Path, monkeypatch):
+    monkeypatch.delenv("PAPER_DOC2X_CJK_FONT", raising=False)
+    source_path = tmp_path / "macros.pdf"
+    with fitz.open() as document:
+        page = document.new_page(width=595, height=842)
+        page.insert_text((55, 125), "The gradient update remains valid.")
+        document.save(source_path)
+
+    pages = list(parse_pdf(source_path, tmp_path / "assets"))
+    paragraph = next(block for block in pages[0]["blocks"] if block["source_text"].startswith("The gradient"))
+    paragraph.update(
+        status="translated",
+        translated_md=r"梯度更新满足 [[MATH_0]] 且 [[MATH_1]]。",
+        placeholders={"[[MATH_0]]": r"$g_{t}^{\top}(-\tilde{g}_{t}) \leq 0$", "[[MATH_1]]": r"$\nabla_{w} L_{t}(w)$"},
+    )
+    target = tmp_path / "macros_out.pdf"
+    export_layout(ExportSource({}, source_path, [block for page in pages for block in page["blocks"]]), target)
+    with fitz.open(target) as output:
+        rendered = output[0].get_text()
+        assert "梯度更新满足" in rendered
+        assert "$" not in rendered
+        assert r"\leq" not in rendered
+        assert r"\nabla" not in rendered

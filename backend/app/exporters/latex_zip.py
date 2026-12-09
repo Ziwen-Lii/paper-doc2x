@@ -15,6 +15,7 @@ from latex2mathml.converter import convert
 import pymupdf as fitz
 
 from .common import TOKEN, ExportSource, asset, original, translated
+from .tabular import rows_from_block, split_table_markdown, translated_rows
 from ..parser.math_guard import EQUATION_NUMBER, UNICODE_OPERATORS, to_latex
 
 
@@ -24,11 +25,13 @@ _TEX = r"""
 \usepackage{fontspec}
 \usepackage{xeCJK}
 \usepackage{amsmath,amssymb}
+\DeclareMathOperator*{\argmax}{arg\,max}
+\DeclareMathOperator*{\argmin}{arg\,min}
 \usepackage{graphicx,booktabs,tabularx}
 \usepackage{tcolorbox}
 \tcbuselibrary{breakable}
 \IfFontExistsTF{STIX Two Text}{\setmainfont{STIX Two Text}}{\setmainfont{texgyretermes-regular.otf}[BoldFont=texgyretermes-bold.otf]}
-\newfontfamily\paperheading{texgyretermes-regular.otf}[BoldFont=texgyretermes-bold.otf]
+\IfFontExistsTF{texgyretermes-regular.otf}{\newfontfamily\paperheading{texgyretermes-regular.otf}[BoldFont=texgyretermes-bold.otf]}{\newcommand{\paperheading}{\rmfamily}}
 \IfFontExistsTF{Noto Serif CJK SC}{\setCJKmainfont{Noto Serif CJK SC}}{%
   \IfFontExistsTF{Songti SC}{\setCJKmainfont{Songti SC}}{\setCJKmainfont{FandolSong-Regular.otf}[BoldFont=FandolSong-Bold.otf]}}
 \setlength{\parindent}{1.7em}
@@ -45,6 +48,14 @@ _TEX = r"""
     \dimen0=\pagegoal \advance\dimen0 by -\pagetotal
     \ifdim\dimen0<68pt \newpage\fi
   \fi}
+\newsavebox{\captionedmediabox}
+\newcommand{\captionedmedia}[1]{\par
+  \sbox{\captionedmediabox}{\begin{minipage}{\linewidth}#1\end{minipage}}%
+  \ifdim\dimexpr\ht\captionedmediabox+\dp\captionedmediabox\relax<\textheight
+    \noindent\usebox{\captionedmediabox}\par\smallskip
+  \else
+    #1
+  \fi}
 \begin{document}
 """
 _TEX_SPECIAL = str.maketrans({
@@ -58,22 +69,44 @@ _REFERENCE = re.compile(r"^(?:\d+(?:\.\d+)*\.?\s*)?(?:references|bibliography|wo
 _CAPTION = re.compile(r"^(fig(?:ure)?\.?|table)\s*([A-Z]?\d+(?:\.\d+)*[a-z]?)\s*[:.\-–—]?", re.I)
 _CJK_CAPTION = re.compile(r"^([图表])\s*([A-Z]?\d+(?:\.\d+)*[a-z]?)", re.I)
 _LIST = re.compile(r"^\s*([-+*•]|\d+[.)])\s+(.+)$")
-_INLINE = re.compile(r"\$([^$\n]+)\$|\*\*([^*\n]+)\*\*|`([^`\n]+)`|(https?://[^\s]+)")
-_SAFE_MATH = re.compile(r"(?:\\[a-zA-Z]+|\\[,;:!{}\[\]_%| ]|[a-zA-Z0-9\s{}^_+*=()\[\].,:<>/|!\-])+\Z")
+_INLINE = re.compile(r"(?<!\\)\$([^$\n]+)\$|\*\*([^*\n]+)\*\*|(?<!\*)\*([^*\n]+)\*(?!\*)|`([^`\n]+)`|(https?://[^\s]+)")
+_SAFE_MATH = re.compile(r"(?:\\[a-zA-Z]+|\\[,;:!{}\[\]_%| \\]|[a-zA-Z0-9\s{}^_+*=()\[\].,:<>/|!\-&'~;?])+\Z")
+_SAFE_MATH_ENVS = {
+    "aligned", "cases", "matrix", "pmatrix", "bmatrix", "vmatrix", "Bmatrix", "Vmatrix",
+    "smallmatrix", "split", "gathered", "array", "subarray",
+}
+_TAG_RE = re.compile(r"\\tag\{([^{}]{1,32})\}")
+_ENV_RE = re.compile(r"\\(begin|end)\{([a-zA-Z*]+)\}")
 _MATH_COMMANDS = {
     "alpha", "beta", "gamma", "delta", "epsilon", "varepsilon", "zeta", "eta", "theta",
-    "vartheta", "iota", "kappa", "lambda", "mu", "nu", "xi", "pi", "varpi", "rho", "sigma",
-    "tau", "upsilon", "phi", "varphi", "chi", "psi", "omega", "Gamma", "Delta", "Theta",
-    "Lambda", "Xi", "Pi", "Sigma", "Upsilon", "Phi", "Psi", "Omega", "frac", "dfrac", "tfrac",
-    "sqrt", "mathbb", "mathcal", "mathfrak", "mathrm", "mathbf", "mathit", "boldsymbol", "text",
+    "vartheta", "iota", "kappa", "lambda", "mu", "nu", "xi", "pi", "varpi", "rho", "varrho",
+    "sigma", "varsigma", "tau", "upsilon", "phi", "varphi", "chi", "psi", "omega",
+    "Gamma", "Delta", "Theta", "Lambda", "Xi", "Pi", "Sigma", "Upsilon", "Phi", "Psi", "Omega",
+    "frac", "dfrac", "tfrac", "binom", "sqrt", "substack", "operatorname",
+    "mathbb", "mathcal", "mathscr", "mathfrak", "mathrm", "mathbf", "mathit", "mathsf", "mathtt",
+    "boldsymbol", "bm", "text", "textbf", "textit", "textrm", "textsf", "texttt", "mbox",
     "overline", "underline", "hat", "widehat", "tilde", "widetilde", "bar", "vec", "dot", "ddot",
-    "sum", "prod", "int", "iint", "oint", "lim", "min", "max", "arg", "sin", "cos", "tan",
-    "exp", "log", "ln", "sup", "inf", "det", "Pr", "cdot", "times", "div", "pm", "mp",
-    "cup", "cap", "subset", "subseteq", "supset", "in", "notin", "ni", "emptyset", "infty",
-    "approx", "sim", "simeq", "equiv", "neq", "le", "leq", "ge", "geq", "ll", "gg", "propto",
-    "to", "rightarrow", "leftarrow", "Rightarrow", "leftrightarrow", "mapsto", "forall", "exists",
-    "partial", "nabla", "perp", "parallel", "langle", "rangle", "left", "right", "mid", "ldots",
-    "cdots", "dots", "vdots", "ddots", "circ", "oplus", "otimes", "underbrace", "overbrace",
+    "acute", "grave", "check", "breve", "mathring", "overrightarrow", "overleftarrow",
+    "sum", "prod", "int", "iint", "iiint", "oint", "lim", "limsup", "liminf",
+    "min", "max", "arg", "argmax", "argmin", "sin", "cos", "tan", "cot", "sec", "csc",
+    "arcsin", "arccos", "arctan", "sinh", "cosh", "tanh", "coth",
+    "exp", "log", "ln", "lg", "sup", "inf", "det", "Pr", "gcd", "ker", "dim", "hom", "deg",
+    "cdot", "times", "div", "pm", "mp", "ast", "star", "bullet", "circ", "oplus", "otimes",
+    "cup", "cap", "bigcup", "bigcap", "bigoplus", "bigotimes", "bigwedge", "bigvee", "setminus",
+    "subset", "subseteq", "supset", "supseteq", "in", "notin", "ni", "emptyset", "varnothing", "infty",
+    "approx", "sim", "simeq", "cong", "equiv", "neq", "ne", "le", "leq", "ge", "geq", "ll", "gg",
+    "prec", "succ", "preceq", "succeq", "propto", "triangleq", "doteq", "models", "vdash", "not",
+    "land", "lor", "wedge", "vee", "neg", "lnot", "colon", "bmod", "pmod", "mod",
+    "to", "rightarrow", "leftarrow", "Rightarrow", "Leftarrow", "leftrightarrow", "Leftrightarrow",
+    "Longrightarrow", "Longleftarrow", "Longleftrightarrow", "implies", "iff", "mapsto", "hookrightarrow",
+    "uparrow", "downarrow", "Updownarrow", "xrightarrow", "xleftarrow",
+    "forall", "exists", "nexists", "partial", "nabla", "perp", "bot", "top", "parallel", "ell", "hbar", "prime",
+    "langle", "rangle", "lfloor", "rfloor", "lceil", "rceil", "lvert", "rvert", "lVert", "rVert", "vert", "Vert",
+    "left", "right", "middle", "big", "Big", "bigg", "Bigg", "bigl", "bigr", "Bigl", "Bigr", "bigm", "Bigm",
+    "mid", "ldots", "cdots", "dots", "vdots", "ddots", "dagger", "ddagger", "diamond", "triangle", "square",
+    "underbrace", "overbrace", "overset", "underset", "stackrel", "boxed",
+    "quad", "qquad", "thinspace", "enspace", "limits", "nolimits", "displaystyle", "textstyle", "scriptstyle",
+    "begin", "end",
 }
 _UNICODE_FROM_TEX = {macro.strip()[1:]: symbol for symbol, macro in UNICODE_OPERATORS.items() if macro.startswith("\\")}
 
@@ -89,6 +122,7 @@ class Unit:
     equation: str | None = None
     equation_tag: str | None = None
     rows: list = field(default_factory=list)
+    translated_rows: list = field(default_factory=list)
     before: list["Unit"] = field(default_factory=list)
     after: list["Unit"] = field(default_factory=list)
 
@@ -116,6 +150,9 @@ def _paired(block: dict, bilingual: bool) -> Unit:
     if TOKEN.search(right) or (block["block_type"] == "reference" and block.get("status") == "skipped"):
         right = ""
     kind = block["block_type"]
+    if kind in {"title", "heading"}:
+        left = re.sub(r"^#{1,6}\s+", "", left)
+        right = re.sub(r"^#{1,6}\s+", "", right)
     if kind == "reference" and _REFERENCE.fullmatch(left):
         kind = "heading"
     if right and kind == "heading" and (number := _HEADING.match(left)):
@@ -154,9 +191,13 @@ def _prepare(source: ExportSource, root: Path) -> list[Unit]:
             continue
         pair = _paired(block, source.bilingual)
         if kind in _MEDIA:
-            if kind == "display_math" and (equation := re.fullmatch(r"\$\$([\s\S]+)\$\$", block.get("source_md") or "")):
-                pair.equation = _validated_math(equation[1])
-                if number := EQUATION_NUMBER.search(block.get("source_text") or ""):
+            if kind == "display_math" and (equation := re.fullmatch(r"\$\$([\s\S]+)\$\$", (block.get("source_md") or "").strip())):
+                raw_eq = equation[1].strip()
+                if tag_match := _TAG_RE.search(raw_eq):
+                    pair.equation_tag = tag_match[1].strip()
+                    raw_eq = _TAG_RE.sub("", raw_eq).strip()
+                pair.equation = _validated_math(raw_eq, display=True)
+                if not pair.equation_tag and (number := EQUATION_NUMBER.search(block.get("source_text") or "")):
                     pair.equation_tag = number[0].strip()[1:-1]
             media = asset(source, block)
             if media and media.suffix.lower() in _IMAGE_TYPES:
@@ -166,9 +207,20 @@ def _prepare(source: ExportSource, root: Path) -> list[Unit]:
                     pair.image_width = bbox[2] - bbox[0]
                 (root / "images").mkdir(exist_ok=True)
                 shutil.copyfile(media, root / pair.image)
-            pair.rows = block.get("table") or []
+            pair.rows = rows_from_block(block)
+            if pair.rows:
+                target_rows = translated_rows(block, pair.rows)
+                if not source.bilingual:
+                    pair.rows = target_rows or pair.rows
+                elif target_rows != pair.rows:
+                    pair.translated_rows = target_rows
             for where, caption in captions.get(block.get("id"), []):
                 (pair.before if where < index else pair.after).append(_paired(caption, source.bilingual))
+            if kind == "table" and pair.rows and not (pair.before or pair.after):
+                source_caption, _ = split_table_markdown(pair.source)
+                target_caption, _ = split_table_markdown(pair.target)
+                if source_caption or target_caption:
+                    pair.before.append(Unit("caption", source_caption, target_caption))
         if not (pair.image or pair.source or pair.target or pair.rows or pair.before or pair.after):
             continue
         group = block.get("merge_group_id")
@@ -193,20 +245,52 @@ def _join_prose(first: str, second: str) -> str:
     return first + separator + second
 
 
-def _validated_math(value: str) -> str | None:
-    expr = to_latex(value).strip()
-    if (0 < len(expr) <= 600 and _SAFE_MATH.fullmatch(expr)
-            and "^^" not in expr and "__" not in expr
-            and set(re.findall(r"\\([a-zA-Z]+)", expr)) <= _MATH_COMMANDS
-            and expr.count(r"\left") == expr.count(r"\right")
-            and expr.count("{") == expr.count("}")):
-        try:
-            convert(expr)
-        except Exception:
-            pass
+def _balanced_envs(expr: str) -> bool:
+    stack: list[str] = []
+    for kind, name in _ENV_RE.findall(expr):
+        if name not in _SAFE_MATH_ENVS:
+            return False
+        if kind == "begin":
+            stack.append(name)
         else:
-            return expr
-    return None
+            if not stack or stack[-1] != name:
+                return False
+            stack.pop()
+    return not stack
+
+
+def _validated_math(value: str, *, display: bool = False) -> str | None:
+    expr = to_latex(value).strip()
+    if display:
+        # Normalize top-level align/align* to aligned so it compiles cleanly inside equation*.
+        expr = re.sub(r"\\begin\{align\*?\}", r"\\begin{aligned}", expr)
+        expr = re.sub(r"\\end\{align\*?\}", r"\\end{aligned}", expr)
+        expr = _TAG_RE.sub("", expr).strip()
+    max_len = 1600 if display else 600
+    if not (0 < len(expr) <= max_len and _SAFE_MATH.fullmatch(expr)):
+        return None
+    if "^^" in expr or "__" in expr:
+        return None
+    if not (set(re.findall(r"\\([a-zA-Z]+)", expr)) <= _MATH_COMMANDS):
+        return None
+    if expr.count(r"\left") != expr.count(r"\right"):
+        return None
+    # Check brace balance (ignoring escaped \{ and \})
+    depth = 0
+    for idx, ch in enumerate(expr):
+        if idx > 0 and expr[idx - 1] == "\\":
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                return None
+    if depth != 0 or not _balanced_envs(expr):
+        return None
+    if not display and ("&" in expr or r"\\" in expr):
+        return None
+    return expr
 
 
 def _math(value: str, plain: bool = False) -> str:
@@ -229,9 +313,11 @@ def _inline(text: str, plain_math: bool = False) -> str:
         elif match[2]:
             parts.append(r"\textbf{" + match[2].translate(_TEX_SPECIAL) + "}")
         elif match[3]:
-            parts.append(r"\texttt{" + match[3].translate(_TEX_SPECIAL) + "}")
+            parts.append(r"\emph{" + match[3].translate(_TEX_SPECIAL) + "}")
+        elif match[4]:
+            parts.append(r"\texttt{" + match[4].translate(_TEX_SPECIAL) + "}")
         else:
-            parts.append(r"\allowbreak{}".join(part.translate(_TEX_SPECIAL) for part in re.split(r"(?<=[/._-])", match[4])))
+            parts.append(r"\allowbreak{}".join(part.translate(_TEX_SPECIAL) for part in re.split(r"(?<=[/._-])", match[5])))
         edge = match.end()
     parts.append(text[edge:].translate(_TEX_SPECIAL))
     return "".join(parts)
@@ -274,16 +360,16 @@ def _latex_text(unit, plain_math):
     return "\n".join(lines)
 
 
-def _table_tex(rows):
+def _table_tex(rows, plain_math: bool = False):
     columns = max(map(len, rows), default=0)
     if not columns:
         return ""
     if columns > 10:
-        return "\n".join(_latex_lines("  |  ".join(str(value) if value is not None else "" for value in row), True) for row in rows)
+        return "\n".join(_latex_lines("  |  ".join(str(value) if value is not None else "" for value in row), plain_math) for row in rows)
     lines = [r"\noindent\begin{tabularx}{\linewidth}{" + "X" * columns + "}", r"\toprule"]
     for index, row in enumerate(rows):
-        cells = [_inline(str(value) if value is not None else "", True) for value in row] + [""] * (columns - len(row))
-        lines.append(" & ".join(cells) + r" \\")
+        cells = [_inline(str(value) if value is not None else "", plain_math) for value in row] + [""] * (columns - len(row))
+        lines.append(" & ".join(cells) + r" \tabularnewline")
         if index == 0 and len(rows) > 1:
             lines.append(r"\midrule")
     return "\n".join([*lines, r"\bottomrule", r"\end{tabularx}\par\smallskip"])
@@ -293,7 +379,7 @@ def _latex_unit(unit, plain_math):
     if unit.kind not in _MEDIA:
         return _latex_text(unit, plain_math)
     if unit.equation and not plain_math:
-        tag = r"\tag{" + unit.equation_tag + "}" if unit.equation_tag else ""
+        tag = r"\tag{" + unit.equation_tag.translate(_TEX_SPECIAL) + "}" if unit.equation_tag else ""
         media = r"\begin{equation*}" + unit.equation + tag + r"\end{equation*}"
     elif unit.image:
         max_height = r".23\textheight" if unit.kind == "display_math" else r".68\textheight"
@@ -302,8 +388,11 @@ def _latex_unit(unit, plain_math):
         image_width = f"{min(natural_width, width_limit):.1f}pt"
         media = (r"\begin{center}\includegraphics[width=" + image_width + ",height=" + max_height
                  + r",keepaspectratio]{" + unit.image + r"}\end{center}")
-    elif unit.kind == "table" and unit.rows:
-        media = _table_tex(unit.rows)
+    elif unit.kind == "table" and (unit.translated_rows or unit.rows):
+        if unit.translated_rows and unit.rows and not unit.image:
+            media = _table_tex(unit.rows, plain_math) + "\n\n" + r"\begin{translation}" + "\n" + _table_tex(unit.translated_rows, plain_math) + "\n" + r"\end{translation}"
+        else:
+            media = _table_tex(unit.translated_rows or unit.rows, plain_math)
     elif unit.kind == "display_math":
         math = unit.source.strip("$")
         media = r"\begin{center}" + _math(math, plain_math) + r"\end{center}"
@@ -312,9 +401,8 @@ def _latex_unit(unit, plain_math):
     before = [_latex_text(part, plain_math) for part in unit.before]
     after = [_latex_text(part, plain_math) for part in unit.after]
     contents = "\n\n".join([*before, media, *after])
-    captions = unit.before + unit.after
-    if unit.image and captions and sum(len(caption.source) + len(caption.target) for caption in captions) <= 600:
-        return r"\par\noindent\begin{minipage}{\linewidth}" + "\n" + contents + "\n" + r"\end{minipage}\par\smallskip"
+    if (unit.image or unit.rows) and (before or after):
+        return "\\captionedmedia{\n" + contents + "\n}"
     return contents
 
 
@@ -430,7 +518,8 @@ def _write_fallback(root: Path, units: list[Unit], destination: Path):
         for page in doc:
             page.insert_textbox(fitz.Rect(0, paper.height - 40, paper.width, paper.height - 22),
                                 str(page.number + 1), fontsize=9, fontname="tiro", align=1)
-        doc.save(destination, garbage=3, deflate=True)
+        doc.subset_fonts()
+        doc.save(destination, garbage=4, deflate=True, deflate_fonts=True)
 
 
 def export_reflowed(source: ExportSource, destination: Path) -> None:
@@ -440,5 +529,9 @@ def export_reflowed(source: ExportSource, destination: Path) -> None:
         _write_tex(root, units)
         if _compile(root):
             shutil.copyfile(root / "main.pdf", destination)
-        else:
-            _write_fallback(root, units, destination)
+            return
+        _write_tex(root, units, plain_math=True)
+        if _compile(root):
+            shutil.copyfile(root / "main.pdf", destination)
+            return
+        _write_fallback(root, units, destination)

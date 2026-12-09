@@ -92,9 +92,10 @@ def render_pdf_region(pdf_path: Path, page_no: int, box: tuple[float, float, flo
         if not 1 <= page_no <= document.page_count:
             raise OCRInputError("Select a PDF page that exists")
         page = document[page_no - 1]
-        # The workbench sends the coordinates after undoing displayed rotation.
-        page.set_rotation(0)
-        clip = normalized_clip(page.rect, box)
+        # Workbench sends normalized coordinates in unrotated space; map them into
+        # displayed orientation so rotated pages still render upright for OCR/Vision.
+        unrotated = page.rect * page.derotation_matrix
+        clip = normalized_clip(unrotated, box) * page.rotation_matrix
         scale = SNIP_DPI / 72
         if ceil(clip.width * scale + 1) * ceil(clip.height * scale + 1) > MAX_OCR_PIXELS:
             raise OCRInputError("Select a smaller PDF region for 220 DPI OCR")
@@ -216,7 +217,10 @@ def formula_latex(text: str) -> str:
     """Preserve existing TeX and normalize common linear OCR math syntax."""
     text = text.strip()
     if text.startswith("```") and text.endswith("```"):
-        text = text.partition("\n")[2].rpartition("```")[0].strip()
+        inner = text[3:-3]
+        if "\n" in inner:
+            inner = inner.partition("\n")[2]
+        text = inner.strip()
     for opening, closing in (("$$", "$$"), (r"\[", r"\]"), (r"\(", r"\)"), ("$", "$")):
         if text.startswith(opening) and text.endswith(closing) and len(text) > len(opening) + len(closing):
             text = text[len(opening):-len(closing)].strip()

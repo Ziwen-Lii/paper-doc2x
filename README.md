@@ -16,6 +16,8 @@
 2. 从论文库上传原始 PDF，在工作台选择页段试译或全篇翻译。
 3. 在「导出」选择「双语对照 PDF」。默认按 A4 重排，每个英文段落后紧跟浅灰框中文。其他 PDF 选项包括保留版式、逐页对照和左右对照。
 
+将「Codex · Luna Fast」设为默认后，新上传的 PDF 默认用 GPT-6 Luna 进行 Vision 解析，翻译也默认用同一模型。预设使用中等推理和 Fast 服务档位，上传时仍可手动选择原生解析或混合 OCR。
+
 Codex 首选当前 App Server，也可直接使用 Exec。旧版 Codex MCP 仍可探测工具，本机旧版在模型生成时超时。相关命令和实测响应见 [协议指南](backend/app/providers/PROTOCOL_GUIDE.md)。
 
 ## OCR 和 PDF 工具

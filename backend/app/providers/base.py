@@ -1,12 +1,21 @@
 from collections.abc import AsyncIterator
 import json
 from pathlib import Path
+import re
 
 from pydantic import BaseModel, Field, ValidationError
 
 
 class ProviderError(RuntimeError):
     """A provider couldn't complete a configured request."""
+
+
+class FatalProviderError(ProviderError):
+    """A non-retryable provider failure (auth, missing binary, invalid model/config)."""
+
+
+_THINK_BLOCK = re.compile(r"<think>[\s\S]*?</think>", re.I)
+_FENCE_BLOCK = re.compile(r"```(?:json)?\s*\n([\s\S]*?)\n?```", re.I)
 
 
 class TranslateItem(BaseModel):
@@ -62,16 +71,41 @@ def extract_json(value: str | dict) -> dict:
         return value
     if not isinstance(value, str):
         raise ProviderError("The provider returned an invalid JSON response.")
-    text = value.strip()
-    if text.startswith("```") and text.endswith("```") and "\n" in text:
-        text = text[text.index("\n") + 1 : -3].strip()
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError as error:
-        raise ProviderError("The provider returned malformed JSON.") from error
-    if not isinstance(parsed, dict):
-        raise ProviderError("The provider must return a JSON object.")
-    return parsed
+    text = _THINK_BLOCK.sub("", value).strip()
+    if not text:
+        raise ProviderError("The provider returned an empty JSON response.")
+
+    candidates = [text]
+    for match in _FENCE_BLOCK.finditer(text):
+        fenced = match.group(1).strip()
+        if fenced:
+            candidates.insert(0, fenced)
+
+    decoder = json.JSONDecoder()
+    for candidate in candidates:
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except json.JSONDecodeError:
+            pass
+        # Handle prose wrappers or multiple concatenated JSON objects.
+        found = []
+        pos = 0
+        while (start := candidate.find("{", pos)) != -1:
+            try:
+                parsed, end = decoder.raw_decode(candidate, start)
+            except json.JSONDecodeError:
+                pos = start + 1
+                continue
+            if isinstance(parsed, dict):
+                found.append(parsed)
+            pos = end
+        if found:
+            # Prefer the last valid object if multiple were emitted (e.g., AGY print).
+            return found[-1]
+
+    raise ProviderError("The provider returned malformed JSON.")
 
 
 def make_translation_prompt(items: list[TranslateItem], context: BatchContext) -> str:
@@ -112,15 +146,33 @@ class Provider:
     async def translate_batch(
         self, items: list[TranslateItem], context: BatchContext
     ) -> list[TranslateOutput]:
+        # Short batch-local IDs prevent 32-char UUID typos on smaller/local models
+        # while preserving single-item / custom IDs if echoed directly.
+        short_to_real = {}
+        prompt_items = []
+        use_short = len(items) > 1 or any(len(item.id) >= 16 for item in items)
+        for index, item in enumerate(items, start=1):
+            if use_short:
+                alias = f"b{index}"
+                short_to_real[alias] = item.id
+                prompt_items.append(TranslateItem(id=alias, type=item.type, text=item.text))
+            else:
+                prompt_items.append(item)
+
         response = await self.generate(
-            make_translation_prompt(items, context), TRANSLATION_SCHEMA, section=context.section_path
+            make_translation_prompt(prompt_items, context), TRANSLATION_SCHEMA, section=context.section_path
         )
         parsed = extract_json(response)
         entries = parsed.get("translations")
         if not isinstance(entries, list):
             raise ProviderError("The response is missing its translations array.")
+        outputs = []
         try:
-            return [TranslateOutput.model_validate(item) for item in entries]
+            for raw_item in entries:
+                validated = TranslateOutput.model_validate(raw_item)
+                real_id = short_to_real.get(validated.id, validated.id)
+                outputs.append(TranslateOutput(id=real_id, zh=validated.zh))
+            return outputs
         except ValidationError as error:
             raise ProviderError("A translation is missing its ID or text.") from error
 

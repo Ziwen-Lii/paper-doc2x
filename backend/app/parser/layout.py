@@ -47,11 +47,29 @@ def _vertical_extent(blocks):
     return min(b["bbox"][1] for b in blocks), max(b["bbox"][3] for b in blocks)
 
 
-def _gutters(blocks, width):
+def _is_centered_banner(block, width, content):
+    x0, y0, x1, y1 = block["bbox"]
+    if x1 - x0 > width * 0.56:
+        return True
+    center = (x0 + x1) / 2
+    if not (x0 < width * 0.48 and x1 > width * 0.52 and abs(center - width / 2) <= width * 0.12):
+        return False
+    if block["block_type"] in {"title", "heading"}:
+        return True
+    # Centered Page-1 frontmatter (authors, "Anonymous submission") has no sibling column alongside it.
+    return not any(
+        other is not block
+        and min(y1, other["bbox"][3]) - max(y0, other["bbox"][1]) > 2.0
+        for other in content
+    )
+
+
+def _gutters(blocks, width, content):
     types = {"paragraph", "heading", "title", "reference"}
     seeds = [
         b for b in blocks
         if b["block_type"] in types
+        and not _is_centered_banner(b, width, content)
         and b["bbox"][2] - b["bbox"][0] >= width * 0.10
     ]
     if len(seeds) < 2:
@@ -82,8 +100,8 @@ def _gutters(blocks, width):
     return sorted(x for _, x in sorted(candidates, reverse=True)[:2])
 
 
-def _order_band(band, width):
-    dividers = _gutters(band, width)
+def _order_band(band, width, content):
+    dividers = _gutters(band, width, content)
     for block in band:
         x0, _, x1, _ = block["bbox"]
         block["col_idx"] = bisect_right(dividers, (x0 + x1) / 2)
@@ -103,13 +121,12 @@ def reading_order(blocks, width, height):
     band = []
     result = headers
     for block in content:
-        x0, _, x1, _ = block["bbox"]
-        if x1 - x0 > width * 0.65:
-            result.extend(_order_band(band, width))
+        if _is_centered_banner(block, width, content):
+            result.extend(_order_band(band, width, content))
             band = []
             result.append(block)
         else:
             band.append(block)
-    result.extend(_order_band(band, width))
+    result.extend(_order_band(band, width, content))
     result.extend(footers)
     return result

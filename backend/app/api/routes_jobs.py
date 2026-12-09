@@ -19,6 +19,7 @@ class JobRequest(BaseModel):
     page_start: int = Field(default=1, ge=1)
     page_end: int | None = Field(default=None, ge=1)
     provider_id: str | None = None
+    model: str | None = Field(default=None, max_length=120)
     style_preset: str = Field(default="academic_fluent", min_length=1, max_length=100)
     skip_references: bool = True
     pre_analyze: bool = True
@@ -31,6 +32,7 @@ class BlockEdit(BaseModel):
 
 class RetranslationRequest(BaseModel):
     provider_id: str | None = None
+    model: str | None = Field(default=None, max_length=120)
     style_preset: str = Field(default="academic_fluent", min_length=1, max_length=100)
     instruction: str = Field(default="", max_length=4000)
 
@@ -54,7 +56,7 @@ async def start_job(request: Request, doc_id: str, body: JobRequest):
     provider_id = await choose_provider(database, body.provider_id)
     return await request.app.state.job_runner.create_job(
         doc_id, body.page_start, body.page_end or document["page_count"], provider_id,
-        body.style_preset, body.skip_references, pre_analyze=body.pre_analyze,
+        body.style_preset, body.skip_references, pre_analyze=body.pre_analyze, model_override=body.model,
     )
 
 
@@ -64,7 +66,12 @@ async def document_jobs(request: Request, doc_id: str):
     await require_document(database, doc_id)
     async with database.connect() as connection:
         rows = await connection.execute_fetchall(
-            "SELECT * FROM translation_jobs WHERE doc_id = ? ORDER BY created_at DESC, id", (doc_id,)
+            """SELECT j.*, o.block_id, o.instruction, o.model_override
+               FROM translation_jobs j
+               LEFT JOIN translation_job_options o ON o.job_id = j.id
+               WHERE j.doc_id = ?
+               ORDER BY j.created_at DESC, j.id""",
+            (doc_id,),
         )
     return [dict(row) for row in rows]
 
@@ -89,8 +96,13 @@ async def job_events(request: Request, job_id: str):
         raise HTTPException(404, "Translation job not found")
 
     async def events():
-        async for name, payload in runner.events(job_id):
-            yield f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        try:
+            async for name, payload in runner.events(job_id):
+                if await request.is_disconnected():
+                    break
+                yield f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        except JobError as error:
+            yield f"event: error\ndata: {json.dumps({'message': error.detail}, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(
         events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
@@ -101,8 +113,8 @@ async def job_events(request: Request, job_id: str):
 async def edit_block(request: Request, block_id: str, body: BlockEdit):
     if body.translated_md is None and body.status is None:
         raise HTTPException(400, "Supply translated text or a block status.")
-    async with request.app.state.database.connect() as connection:
-        await connection.execute("BEGIN IMMEDIATE")
+
+    async def _update(connection):
         row = await (await connection.execute("SELECT * FROM blocks WHERE id = ?", (block_id,))).fetchone()
         if row is None:
             raise HTTPException(404, "Block not found")
@@ -113,13 +125,17 @@ async def edit_block(request: Request, block_id: str, body: BlockEdit):
                 validate_placeholders(block["source_md"], translated)
             except TranslationValidationError as error:
                 raise HTTPException(422, str(error)) from error
-        status = body.status or ("edited" if translated else "pending")
+        status = body.status or ("edited" if translated.strip() else "pending")
+        if status == "edited" and not translated.strip():
+            raise HTTPException(422, "Translated text cannot be empty when status is edited.")
+        now = utcnow()
         await connection.execute(
             "UPDATE blocks SET translated_md = ?, status = ?, error_msg = NULL, updated_at = ? WHERE id = ?",
-            (translated, status, utcnow(), block_id),
+            (translated, status, now, block_id),
         )
-        await connection.commit()
-    return {**block, "translated_md": translated, "status": status, "error_msg": None}
+        return {**block, "translated_md": translated, "status": status, "error_msg": None, "updated_at": now}
+
+    return await request.app.state.database.run_write(_update)
 
 
 @router.post("/blocks/{block_id}/retranslate", status_code=202)
@@ -135,7 +151,7 @@ async def retranslate_block(request: Request, block_id: str, body: Retranslation
     provider_id = await choose_provider(database, body.provider_id)
     return await request.app.state.job_runner.create_job(
         row["doc_id"], row["page_no"], row["page_no"], provider_id, body.style_preset,
-        False, pre_analyze=False, block_id=block_id, instruction=body.instruction,
+        False, pre_analyze=False, block_id=block_id, instruction=body.instruction, model_override=body.model,
     )
 
 

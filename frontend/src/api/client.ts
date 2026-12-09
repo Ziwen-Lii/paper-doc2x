@@ -4,11 +4,20 @@ export interface DocRecord {
   filename: string;
   page_count: number;
   parsed_pages?: number;
+  translatable_blocks?: number;
+  translated_blocks?: number;
+  failed_blocks?: number;
   source_lang: string;
   target_lang: string;
   parse_mode: string;
   status: 'uploaded' | 'parsing' | 'parsed' | 'parse_failed';
-  meta: { authors?: string; parse_error?: string; paper_brief?: string; toc?: { level: number; title: string; page_no: number }[] };
+  meta: {
+    authors?: string;
+    parse_error?: string;
+    paper_brief?: string;
+    vision_warnings?: { page_no: number; error: string }[];
+    toc?: { level: number; title: string; page_no: number }[];
+  };
   created_at: string;
   updated_at: string;
 }
@@ -59,6 +68,19 @@ export interface ProviderProfile {
   concurrency_limit: number;
   is_default: boolean;
   created_at?: string;
+}
+
+export interface ModelOption {
+  id: string;
+  label: string;
+  vision: boolean;
+  source: 'live' | 'preset' | 'current';
+}
+
+export interface ModelDiscoveryResult {
+  models: ModelOption[];
+  live: boolean;
+  message: string;
 }
 
 export interface Job {
@@ -124,9 +146,17 @@ export async function download(response: Response) {
   const url = URL.createObjectURL(await response.blob());
   const link = document.createElement('a');
   link.href = url;
-  link.download = encoded ? decodeURIComponent(encoded) : ordinary ?? 'paper-doc2x';
+  let filename = ordinary ?? 'paper-doc2x';
+  if (encoded) {
+    try {
+      filename = decodeURIComponent(encoded);
+    } catch {
+      filename = ordinary ?? 'paper-doc2x';
+    }
+  }
+  link.download = filename;
   document.body.appendChild(link);
   link.click();
   link.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 1000);
+  setTimeout(() => URL.revokeObjectURL(url), 30_000);
 }
